@@ -22,7 +22,13 @@ Two roles, enforced by the device at the proxy layer:
   `X-Requested-With: antitailgate` (CSRF defense). Missing/ wrong → `415` / `403`.
 - The ingest `badge-read` endpoint requires `POST`; a body, if present, must be
   `application/json`. An empty `POST` is accepted (mints an anonymous token).
-- Non-canonical paths (encoded `..`, backslashes) are rejected with `400`.
+- **Cross-site browser requests are rejected (`403`)** on every mutating
+  endpoint, `badge-read` included: `Sec-Fetch-Site` other than `same-origin` /
+  `none`, or (older browsers) an `Origin` that doesn't match the camera.
+  Server-to-server callers (door controllers, VMS, curl) send neither header
+  and are unaffected.
+- Non-canonical paths (dot-segments, backslashes, encoded forms of either)
+  are rejected with `400`.
 - All examples use `curl -k --anyauth -u "$U:$P"`; set `$U`/`$P` from `.env.devices`.
 
 ---
@@ -33,7 +39,10 @@ Creates one access token. Optional JSON body enriches the event history.
 
 **Body** (optional): `{"door": "Front Door", "card": "ABC123"}`
 - `door` → stored as the event `source`; `card` (or legacy `badge_id`) → `badge_id`.
-- `card`/`door` may be a JSON string or integer.
+- `card`/`door` may be a JSON string or integer, at most 63 bytes, with no
+  control characters (`400` otherwise — values are rejected, never truncated).
+- `door` may not be `aoa` or start with `IO Port` (reserved for the camera's
+  own triggers).
 
 ```sh
 curl -k --anyauth -u "$U:$P" -X POST \
@@ -75,6 +84,8 @@ curl -k --anyauth -u "$U:$P" "https://$CAM/local/antitailgate/admin/status"
 {
   "token_count": 0,
   "stats": { "badge_reads": 12, "authorized": 9, "alarms": 2 },
+  "health": { "aoa_subscribed": true, "aoa_last_event": 1796318000,
+              "io_port": -2, "alarm_event_declared": true },
   "events": [ { "timestamp": "…Z", "type": "badge_read|line_crossing",
                 "source": "…", "outcome": "token_created|authorized|alarm|expired",
                 "badge_id": "…" } ],
@@ -84,6 +95,12 @@ curl -k --anyauth -u "$U:$P" "https://$CAM/local/antitailgate/admin/status"
 
 `stats` are monotonic session counters (correct even after the 50-entry history
 ring wraps). `events`/`alarms` are the most recent 50 each.
+
+`health` is what to monitor: `aoa_subscribed=false` means line crossings are
+**not** being detected (the app retries every 30 s; check the scenario ID).
+`aoa_last_event` is the Unix time of the last delivery on the scenario (0 =
+none since start). `io_port` is the subscribed 0-based input, `-2` = off.
+`alarm_event_declared=false` means alarms can't reach action rules / the VMS.
 
 ---
 
@@ -106,7 +123,18 @@ values — only `…Configured` booleans:
 
 `POST` is **two-phase**: every field is validated first; if any field is
 invalid the whole request is rejected with `400` and **nothing** is persisted.
-Only changed fields are written. Unknown fields are rejected.
+Only changed fields are written. Unknown fields are rejected. If the device
+fails to store a field, the response is `500` naming it (the other changes are
+kept and reported; the in-memory state never claims an unstored value).
+
+Cross-field rules (all `400`):
+- `AlarmActionTlsMode: "pin"` requires a pinned key (stored or in the request).
+- `custom_http`: `http` mode needs an `http://` URL; the TLS modes need `https://`.
+- **Secret binding.** Changing where a stored credential would be sent — a new
+  host / URL origin, a weaker TLS mode (verify/pin → noverify → http), or a
+  different pinned key — requires re-entering `AlarmActionPass` (and, for
+  `custom_http`, `AlarmActionHeader`) or explicitly clearing it. A stored
+  secret is never silently carried to a new destination.
 
 ```sh
 curl -k --anyauth -u "$U:$P" -X POST \
@@ -119,12 +147,17 @@ curl -k --anyauth -u "$U:$P" -X POST \
 
 `200`: `{"status":"ok","updated":["TokenExpirationSeconds",…]}`
 
-### Secret fields (password / header)
+### Secret fields (password / header / pin)
 
-`AlarmActionPass` and `AlarmActionHeader` are **keep-if-blank**: send them only
-to change the value. Omitting them (or sending `""`) leaves the stored value
-untouched. To erase: `{"AlarmActionClearPass": true}` /
-`{"AlarmActionClearHeader": true}`.
+`AlarmActionPass`, `AlarmActionHeader` and `AlarmActionPin` are
+**keep-if-blank**: send them only to change the value. Omitting them (or
+sending `""`) leaves the stored value untouched. To erase:
+`{"AlarmActionClearPass": true}` / `{"AlarmActionClearHeader": true}` /
+`{"AlarmActionClearPin": true}` (a value and its clear flag together → `400`).
+
+Outbound auth: Digest is always offered; **Basic only over `verify` / `pin`**
+(over `noverify` / `http` a man-in-the-middle could request Basic and read the
+password).
 
 ### Field summary
 
@@ -163,4 +196,5 @@ Restores default configuration and clears runtime state. `200`.
 
 ## GET `/admin/test`  (admin)
 
-Health check: `{"status":"ok","app":"antitailgate","version":"1.0.0"}`.
+Liveness check: `{"status":"ok","app":"antitailgate","version":"1.1.0"}`.
+(For subsystem health use `/admin/status` → `health`.)

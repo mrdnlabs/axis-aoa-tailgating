@@ -11,54 +11,50 @@ A self-contained ACAP (Axis Camera Application Platform) running directly on an 
 - Publishes a native Axis stateful event (`tnsaxis:CameraApplicationPlatform/antitailgate/TailgatingAlarm`) that appears in the camera's event system and can drive action rules (recordings, relay outputs, PTZ, notifications)
 - Hosts a web dashboard and settings UI directly on the camera
 
+## Requirements
+
+- **AXIS OS 12.10 or later** (the package declares `min 12.10.68`, the AXIS
+  OS of the 12.10 SDK it is built with), up to AXIS OS 13.
+- aarch64 (ARTPEC-8/9, CV25) or armv7hf (ARTPEC-7) camera with AXIS Object
+  Analytics.
+
+The manifest uses schema 2.x, which the ACAP Signing Service requires and
+which only AXIS OS 12.10+ understands. Older firmware needs a 1.0.x build.
+
 ## Quick Start
 
 ### 1. Build
 
 ```bash
-./build.sh aarch64
-# Produces: app/Anti-Tailgating_1_0_0_aarch64.eap
+./build.sh aarch64      # -> app/Anti-Tailgating_1_1_0_aarch64.eap
+./build.sh armv7hf      # -> app/Anti-Tailgating_1_1_0_armv7hf.eap
 ```
 
-For ARTPEC-7 cameras:
-```bash
-./build.sh armv7hf
-```
+The build pins the SDK image (12.10.0) by digest and verifies the vendored
+CivetWeb sources by sha256.
 
-### 2. Enable Unsigned Applications
+### 2. Sign
 
-Either via the camera web UI (**Settings → Apps → Allow unsigned applications**)
-or over VAPIX:
+Release builds are signed with the Axis **ACAP Signing Service**
+(<https://www.axis.com/support/acap-signing>, any axis.com account): set your
+assigned `vendorId` in `app/manifest.json` (it must match `vendor`), rebuild,
+then upload each `.eap` to the service, which returns the signed package.
+`build.sh` warns while `vendorId` is still the `0000000000` placeholder.
 
-```bash
-curl -k --anyauth -u "$CAMERA_USER:$CAMERA_PASS" -X POST \
-  "https://$CAMERA_IP/axis-cgi/applications/config.cgi?action=set&name=AllowUnsigned&value=true"
-```
-
-> A factory reset turns this back off (the default is `false` from AXIS OS
-> 12.0), after which `upload.cgi` answers a bare `Error:2`. Axis plans to
-> remove the toggle around AXIS OS 13 — the durable path is a signed `.eap`.
+A signed package installs with **Allow unsigned applications** left off,
+which is the AXIS OS 12 default. Only for lab testing an unsigned build should
+you turn it on temporarily, and back off afterwards. A factory reset turns it
+off; Axis plans to remove the toggle around AXIS OS 13.
 
 ### 3. Install
 
-Set device-specific values in `.env.devices` (gitignored — see `.env.devices.example` if provided) or substitute inline. Then upload via VAPIX. `curl` (with HTTPS) works on most setups:
+Set device-specific values in `.env.devices` (git-ignored) and upload the
+signed package via VAPIX:
 
 ```bash
-curl -k --digest -u "$CAMERA_USER:$CAMERA_PASS" \
-  -F "packfil=@app/Anti-Tailgating_1_0_0_aarch64.eap" \
+curl -k --anyauth -u "$CAMERA_USER:$CAMERA_PASS" \
+  -F "packfil=@Anti-Tailgating_1_1_0_aarch64_signed.eap" \
   "https://$CAMERA_IP/axis-cgi/applications/upload.cgi"
-```
-
-Or with Python `requests` (HTTP works for older firmware):
-
-```python
-import requests
-from requests.auth import HTTPDigestAuth
-with open('app/Anti-Tailgating_1_0_0_aarch64.eap', 'rb') as f:
-    r = requests.post(f'https://{CAMERA_IP}/axis-cgi/applications/upload.cgi',
-                      auth=HTTPDigestAuth(CAMERA_USER, CAMERA_PASS),
-                      files={'packfil': f}, verify=False)
-print(r.status_code, r.text)
 ```
 
 ### 4. Open Web UI
@@ -79,7 +75,8 @@ Key endpoints:
 | `/local/antitailgate/admin/status` | GET | Admin-only status, event history, and alarm history |
 | `/local/antitailgate/admin/config` | GET/POST | Admin-only config read/write |
 | `/local/antitailgate/admin/threshold-crossing` | POST | Admin-only test/fallback crossing trigger |
-| `/local/antitailgate/admin/test` | GET | Admin-only health check |
+| `/local/antitailgate/admin/test` | GET | Admin-only liveness check (version) |
+| `/local/antitailgate/admin/test-alarm-action` | POST | Admin-only: run the configured action once |
 | `/local/antitailgate/admin/clear-history` | POST | Admin-only history reset |
 | `/local/antitailgate/admin/reset-defaults` | POST | Admin-only config reset |
 
@@ -102,7 +99,7 @@ Stored via the AXParameter API; persist across restarts and firmware upgrades.
 |-----------|---------|-------------|
 | `AlarmActionType` | `none` | `none`, `virtual_input`, `a9210_output`, or `custom_http` |
 | `AlarmActionTlsMode` | `verify` | Outbound TLS: `verify` (system CA), `pin` (pinned key), `noverify` (self-signed), `http` (cleartext) |
-| `AlarmActionPin` | `""` | `sha256//…` pinned public key, used when `TlsMode=pin` |
+| `AlarmActionPin` | `""` | `sha256//…` pinned public key; required when `TlsMode=pin` (keep-if-blank) |
 | `AlarmActionHost` | `""` | Target host for `virtual_input` / `a9210_output` (Axis device IP) |
 | `AlarmActionPort` | `"1"` | Virtual input / output port number (1–65535) |
 | `AlarmActionDuration` | `"5"` | Pulse duration in **seconds** (1–3600); the device times the pulse itself |
@@ -119,24 +116,35 @@ Stored via the AXParameter API; persist across restarts and firmware upgrades.
 
 - The API is reached only through Axis's reverse proxy (device authentication + TLS). The internal CivetWeb listener binds `127.0.0.1:8080`; there is no direct network access, and handlers are registered only at the proxy-prefixed paths.
 - Two proxy roles: `/local/antitailgate/admin/*` (admin) and `/local/antitailgate/ingest/*` (operator).
-- **Path canonicalization:** requests whose decoded path differs from their cleaned path (encoded `..`, backslashes) are rejected with `400`, so an operator cannot reach an admin handler via separator tricks.
-- **CSRF / method contract:** mutating endpoints require `POST`; admin mutations additionally require `Content-Type: application/json` and `X-Requested-With: antitailgate`. A simple cross-origin form can set neither.
-- **Input validation:** every field is validated (host/URL/header/scenario/port/pin shape, control-char rejection, UTF-8, integer ranges) *before* anything is persisted — a config POST is all-or-nothing.
+- **Path canonicalization:** requests whose decoded path differs from their cleaned path (dot-segments, backslashes, or encoded forms of either) are rejected with `400`, so an operator cannot reach an admin handler via separator tricks.
+- **CSRF / method contract:** mutating endpoints require `POST`; admin mutations additionally require `Content-Type: application/json` and `X-Requested-With: antitailgate`. **Every** mutating endpoint — the operator `badge-read` included — rejects cross-site browser requests (`Sec-Fetch-Site`, or `Origin` on older browsers), so a web page can't make a logged-in browser mint tokens that would let a tailgater through. Door controllers and VMS integrations are unaffected.
+- **Input validation:** every field is validated (host/URL/header/scenario/port/pin shape, control-char rejection, UTF-8, integer ranges) *before* anything is persisted — a config POST is all-or-nothing. Badge `card`/`door` values are length- and charset-checked (no log forging) and can't impersonate the camera's own trigger sources.
 
 ### Outbound alarm actions
 
-- `AlarmActionTlsMode` controls the outbound TLS posture: `verify` (public CA), `pin` (pin the peer's key via `AlarmActionPin`, the right choice for a self-signed Axis peripheral on a bare IP), `noverify`, or `http` (cleartext, last resort). Redirects are never followed on a credentialed request, so auth/body cannot be re-targeted to another host. The scheme is restricted to `http`/`https`.
+- `AlarmActionTlsMode` controls the outbound TLS posture: `verify` (public CA), `pin` (pin the peer's key via `AlarmActionPin`, the right choice for a self-signed Axis peripheral on a bare IP), `noverify`, or `http` (cleartext, last resort). `pin` without a pin is refused, never downgraded. Redirects are never followed on a credentialed request, and the scheme is restricted to `http`/`https`.
+- Digest auth is always offered; **Basic only over `verify`/`pin`**, so a man-in-the-middle on a `noverify`/`http` link can't downgrade to Basic and read the password.
+- Logs show only `scheme://host` of the target — webhook paths/queries (which often *are* the secret) are never logged.
 - `a9210_output` uses the device-side timed-pulse form in a single request, so the relay drops even if this app crashes or is restarted mid-pulse.
 
 ### Credential handling
 
 - `AlarmActionPass` and `AlarmActionHeader` use the AXParameter `password` type: masked in `param.cgi?action=list` (returns `******`), in the AXIS OS 12.7+ audit log, and in the settings UI. The ACAP reads them via `ax_parameter_get` for the outbound request.
-- `/admin/config` (GET) never echoes a secret's value — only `…Configured` booleans. Both secrets are **keep-if-blank** on save; clear with `{"AlarmActionClearPass": true}` / `{"AlarmActionClearHeader": true}`.
+- `/admin/config` (GET) never echoes a secret's value — only `…Configured` booleans. Password, header and pin are **keep-if-blank** on save; clear with `AlarmActionClearPass` / `AlarmActionClearHeader` / `AlarmActionClearPin`.
+- **Secrets are bound to their destination.** Re-pointing the action (new host or URL origin), weakening its TLS mode, or swapping the pinned key requires re-entering the password/header. An admin who cannot read the stored password therefore cannot redirect it to a server they control.
+- Request bodies and stack copies holding secrets are zeroed after use.
 
 ### Residual risk
 
 - AXParameter stores `password`-typed values unencrypted on the device's flash. A root compromise or physical flash extraction still exposes them; there is no Axis keystore for ACAPs.
+- The loopback listener (`127.0.0.1:8080`) trusts that only the device's Apache reaches it. Another process **on the camera** (e.g. a malicious ACAP) could call the API directly without device authentication. Only install ACAPs you trust.
 - Upgrading from an older build that stored a secret as a plain `String` masks it from `param.cgi` going forward, but the on-flash residue remains until the next write. **Rotate any credential previously exposed via `param.cgi`.**
+
+### Operational notes
+
+- `/admin/status` → `health` reports whether the AOA subscription is live (the app retries every 30 s if not) and whether the alarm event is declared; the dashboard shows a warning banner when either is down.
+- A second tailgate while the alarm is still raised produces a fresh `false→true` edge on the TailgatingAlarm event, so action rules fire for each tailgater.
+- The digital-input trigger debounces edges closer than 500 ms (relay chatter = one token).
 
 ## Project Structure
 
@@ -144,6 +152,7 @@ Stored via the AXParameter API; persist across restarts and firmware upgrades.
 app/
 ├── manifest.json          # ACAP manifest (schemaVersion 1.9.0)
 ├── main.c                 # Entry point, GMainLoop, signal handling, shutdown watchdog
+├── version.h              # APP_VERSION (build.sh checks it matches the manifest)
 ├── config.c / config.h    # AXParameter get/set + fallback file (raw layer)
 ├── settings.c / settings.h# Validated in-memory config snapshot + change callbacks
 ├── json_util.c / .h       # Strict flat-object JSON parser (UTF-8, no dup keys)
@@ -159,7 +168,7 @@ app/
     ├── index.html         # Dashboard + Settings SPA (strict CSP, no inline JS)
     ├── app.js             # Polling, DOM updates, settings
     └── style.css          # Responsive styling
-Dockerfile                 # Multi-arch ACAP build (axisecp/acap-native-sdk:12.9.0)
+Dockerfile                 # Multi-arch ACAP build (axisecp/acap-native-sdk:12.10.0, digest-pinned)
 build.sh                   # Build helper (--no-cache; verifies CivetWeb sha256)
 docs/                      # Documentation
 ```

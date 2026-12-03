@@ -1,13 +1,14 @@
 {
-  "schemaVersion": "1.9.0",
+  "schemaVersion": "2.0.0",
   "acapPackageConf": {
     "setup": {
       "appName": "antitailgate",
       "friendlyName": "Anti-Tailgating",
       "vendor": "MRDN Labs",
-      "embeddedSdkVersion": "3.0",
+      "vendorId": "0000000000",
       "runMode": "respawn",
-      "version": "1.0.0",
+      "version": "1.1.0",
+      "compatibleOsVersions": [ { "max": "13" } ],
       "user": {
         "username": "sdk",
         "group": "sdk"

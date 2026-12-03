@@ -4,9 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <!-- Strict CSP: no inline scripts (all handlers are wired in app.js via
-       addEventListener), scripts only from this origin, no framing. -->
+       addEventListener), scripts only from this origin.  (frame-ancestors is
+       ignored in a meta CSP; the app's state-changing API rejects cross-site
+       requests server-side instead.) -->
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'" />
+        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'" />
   <title>Anti-Tailgating</title>
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -14,7 +16,7 @@
 
 <header>
   <h1>Anti-Tailgating</h1>
-  <span class="badge">v1.0.0</span>
+  <span class="badge">v1.1.0</span>
   <span id="poll-indicator" title="Polling active"></span>
 </header>
 
@@ -40,6 +42,8 @@
       <div class="status-row">
         <div id="status-dot" class="dot idle"></div>
         <span id="status-text">Idle — no pending tokens</span>
+      </div>
+      <div id="health-banner" class="health-banner" role="status" hidden>
       </div>
     </div>
 
@@ -204,6 +208,7 @@
               <label for="cfg-alarm-pin">Pinned key (<code>sha256//…</code>)</label>
               <input type="text" id="cfg-alarm-pin" placeholder="sha256//BASE64…" />
               <span class="hint" id="cfg-alarm-pin-status"></span>
+              <button type="button" data-action="clear-pin">Clear Saved Pin</button>
             </div>
           </div>
         </div>

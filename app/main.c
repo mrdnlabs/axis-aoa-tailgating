@@ -1,4 +1,5 @@
 #include "config.h"
+#include "version.h"
 #include "settings.h"
 #include "token_manager.h"
 #include "event_subscriber.h"
@@ -41,7 +42,10 @@ static gboolean on_signal(gpointer user_data)
     syslog(LOG_INFO, "antitailgate: signal received, shutting down");
     if (g_loop)
         g_main_loop_quit(g_loop);
-    return G_SOURCE_REMOVE;
+    /* CONTINUE keeps GLib's handler installed: removing the last source
+     * restores SIG_DFL, so a second SIGTERM during teardown would kill us
+     * mid-cleanup. */
+    return G_SOURCE_CONTINUE;
 }
 
 /* SIGALRM handler: last-chance escape if the cleanup chain wedges (usually
@@ -65,7 +69,7 @@ static void on_cleanup_alarm(int sig)
 int main(void)
 {
     openlog(APP_NAME, LOG_PID | LOG_CONS, LOG_USER);
-    syslog(LOG_INFO, "antitailgate: starting v1.0.0");
+    syslog(LOG_INFO, "antitailgate: starting v" APP_VERSION);
 
     /* One unsignaled SIGPIPE from libcurl on a half-closed connection would
      * terminate the whole ACAP.  Ignore it here; libcurl's per-handle
@@ -82,6 +86,7 @@ int main(void)
 
     Settings s;
     settings_get(&s);
+    settings_wipe(&s);   /* only non-secret fields are used below */
 
     /* 2. Token manager */
     token_manager_init(s.token_ttl);
@@ -89,12 +94,17 @@ int main(void)
     /* 3. Alarm handler (libcurl) */
     alarm_handler_init();
 
-    /* 4a. Event publisher (declare outbound Axis event) */
-    event_publisher_init();
+    /* 4a. Event publisher (declare outbound Axis event).  Non-fatal, but a
+     * failure means alarms are counted without ever reaching action rules
+     * or the VMS, so say so loudly; /admin/status reports it too. */
+    if (!event_publisher_init())
+        syslog(LOG_ERR, "antitailgate: TailgatingAlarm event could not be declared; "
+               "alarms will not be published to the event system");
 
     /* 4. Web server */
     if (!web_server_init(WEB_PORT)) {
         syslog(LOG_ERR, "antitailgate: web_server_init failed");
+        event_publisher_cleanup();
         alarm_handler_cleanup();
         token_manager_cleanup();
         config_cleanup();
@@ -158,11 +168,18 @@ int main(void)
 
     alarm_handler_begin_shutdown();  /* abort in-flight workers promptly */
     web_server_cleanup();
-    alarm_handler_drain(3000);
+    bool drained = alarm_handler_drain(2000);
     input_trigger_cleanup();
     event_subscriber_cleanup();
     event_publisher_cleanup();
-    alarm_handler_cleanup();
+    alarm_handler_cleanup();         /* skips curl teardown if !drained */
+    if (!drained) {
+        /* A worker is still inside libcurl and may touch the token history
+         * or settings when it returns.  Exit without freeing what it uses. */
+        syslog(LOG_WARNING, "antitailgate: exiting with alarm worker(s) in flight");
+        closelog();
+        _exit(0);
+    }
     token_manager_cleanup();
     config_cleanup();
 

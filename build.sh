@@ -2,15 +2,29 @@
 set -e
 
 ARCH="${1:-armv7hf}"
-VERSION="12.9.0"
+VERSION="12.10.0"   # oldest SDK that emits manifest schema 2.x (required for signing); install floor = this AXIS OS
 UBUNTU_VERSION="24.04"
 
-if [[ "$ARCH" != "armv7hf" && "$ARCH" != "aarch64" ]]; then
-  echo "Usage: $0 [armv7hf|aarch64]"
-  exit 1
-fi
+case "$ARCH" in
+  # Content digests of axisecp/acap-native-sdk:${VERSION}-${ARCH}-ubuntu24.04
+  # (resolved 2026-12).  Update together with VERSION.
+  aarch64) SDK_DIGEST="sha256:908c63475de6274e8bb8889d11fe8068c16f6c18a73f3d17084acc5d1ec178a3" ;;
+  armv7hf) SDK_DIGEST="sha256:c3cd0100b131b600d6f851602db6a5982f75688a21db28715ccf31d019a21075" ;;
+  *) echo "Usage: $0 [armv7hf|aarch64]"; exit 1 ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# The manifest version, the C APP_VERSION, and the UI badge must agree.
+APP_VER="$(grep -o '"version": *"[0-9.]*"' "${SCRIPT_DIR}/app/manifest.json" | grep -o '[0-9][0-9.]*')"
+grep -q "APP_VERSION \"${APP_VER}\"" "${SCRIPT_DIR}/app/version.h" || {
+  echo "ERROR: app/version.h APP_VERSION does not match manifest version ${APP_VER}" >&2; exit 1; }
+grep -q "v${APP_VER}<" "${SCRIPT_DIR}/app/html/index.html" || {
+  echo "ERROR: app/html/index.html version badge does not match ${APP_VER}" >&2; exit 1; }
+if grep -q '"vendorId": *"0000000000"' "${SCRIPT_DIR}/app/manifest.json"; then
+  echo "WARNING: manifest vendorId is the placeholder 0000000000; the ACAP Signing" >&2
+  echo "         Service will reject this package. Set your real vendorId first." >&2
+fi
 
 # Download + integrity-check CivetWeb.  A git tag is mutable, so pin the
 # content by sha256 (v1.16, verified 2026-10): tampering or a moved tag
@@ -50,7 +64,7 @@ done
 echo "CivetWeb ${CIVETWEB_VERSION} verified."
 
 IMAGE_TAG="antitailgate-acap:${ARCH}"
-EAP_NAME="Anti-Tailgating_1_0_0_${ARCH}.eap"
+EAP_NAME="Anti-Tailgating_${APP_VER//./_}_${ARCH}.eap"
 
 echo "Building for ${ARCH}..."
 # --no-cache: BuildKit on WSL2 can serve a stale COPY layer when source files
@@ -60,6 +74,7 @@ docker build \
   --no-cache \
   --build-arg ARCH="${ARCH}" \
   --build-arg VERSION="${VERSION}" \
+  --build-arg SDK_DIGEST="${SDK_DIGEST}" \
   --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
   -t "${IMAGE_TAG}" \
   "${SCRIPT_DIR}"
@@ -79,6 +94,7 @@ echo "  curl -k --anyauth -u \"\$CAMERA_USER:\$CAMERA_PASS\" \\"
 echo "    -F \"packfil=@${EAP_PATH}\" \\"
 echo "    \"https://\$CAMERA_IP/axis-cgi/applications/upload.cgi\""
 echo ""
-echo "  # unsigned builds need AllowUnsigned=true first:"
-echo "  curl -k --anyauth -u \"\$CAMERA_USER:\$CAMERA_PASS\" -X POST \\"
-echo "    \"https://\$CAMERA_IP/axis-cgi/applications/config.cgi?action=set&name=AllowUnsigned&value=true\""
+echo "This build is UNSIGNED.  Sign it via the ACAP Signing Service"
+echo "(https://www.axis.com/support/acap-signing) and install the signed file."
+echo "Only for lab testing of an unsigned build: temporarily set AllowUnsigned=true"
+echo "(applications/config.cgi), and set it back to false afterwards."

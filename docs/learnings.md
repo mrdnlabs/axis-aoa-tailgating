@@ -148,9 +148,14 @@ For the door controller integration, this is not needed: the A1210 action rule f
 
 ## 10. Apache Proxy Reliability
 
-The web UI sets `const API_BASE = \`http://\${hostname}:8080\`` and calls the CivetWeb server directly on port 8080. The Apache reverse proxy (`ProxyPass /local/antitailgate/api/ http://localhost:8080/`) configured via the `manifest.json` `reverseProxy` block may or may not work reliably depending on the camera's mod_proxy configuration.
-
-**Recommendation**: Use port 8080 directly for all external integrations (door controllers, badge readers, test scripts). Do not rely on the Apache proxy path for anything outside the web UI's own internal API calls.
+> **Superseded.** Early builds called CivetWeb directly on `:8080`, which
+> bypassed device authentication entirely. Current builds bind CivetWeb to
+> `127.0.0.1:8080` only, and **every** caller (web UI, door controllers, VMS,
+> scripts) goes through the authenticated reverse proxy:
+> `/local/antitailgate/admin/*` (admin) and `/local/antitailgate/ingest/*`
+> (operator). The proxy has been reliable on AXIS OS 12.x once the files in
+> the package have sane permissions (see the WSL/777 note in the guidance).
+> See [api-reference.md](api-reference.md).
 
 ---
 

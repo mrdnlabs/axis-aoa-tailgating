@@ -9,7 +9,7 @@
 
 typedef struct {
     uint64_t  id;
-    int64_t   expiry_mono;  /* CLOCK_MONOTONIC seconds; NTP-jump safe */
+    int64_t   expiry_mono;  /* g_get_monotonic_time() microseconds; NTP-jump safe */
     char      badge_id[64];
     char      source[64];
 } Token;

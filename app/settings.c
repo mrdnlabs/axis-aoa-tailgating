@@ -3,10 +3,12 @@
 #include "validate.h"
 #include "event_subscriber.h"
 #include "input_trigger.h"
+#include "token_manager.h"
 
 #include <axsdk/axparameter.h>
 #include <glib.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
 
@@ -29,10 +31,15 @@
 #define P_PAYLOAD    "AlarmActionPayload"
 #define P_HEADER     "AlarmActionHeader"
 
+#define K_CLEAR_PASS   "AlarmActionClearPass"
+#define K_CLEAR_HEADER "AlarmActionClearHeader"
+#define K_CLEAR_PIN    "AlarmActionClearPin"
+
 static Settings g_settings;
-static GMutex   g_settings_lock;
+static GMutex   g_settings_lock;   /* guards g_settings */
+static GMutex   g_apply_lock;      /* serializes settings_apply / reset */
 static bool     g_ready = false;
-static AXParameter *g_ax = NULL; /* borrowed from config.c for callbacks */
+static AXParameter *g_ax = NULL;   /* borrowed from config.c for callbacks */
 
 /* ------------------------------------------------------------------ */
 /* Enum <-> string                                                     */
@@ -76,6 +83,24 @@ static bool alarm_tls_from_str(const char *s, AlarmTlsMode *out)
     return false;
 }
 
+/* Authenticated TLS (verify/pin) > unauthenticated TLS > cleartext. */
+static int tls_rank(AlarmTlsMode m)
+{
+    switch (m) {
+        case TLS_VERIFY:
+        case TLS_PIN:      return 3;
+        case TLS_NOVERIFY: return 2;
+        default:           return 1;
+    }
+}
+
+void settings_wipe(Settings *s)
+{
+    if (!s) return;
+    explicit_bzero(s->alarm_pass, sizeof s->alarm_pass);
+    explicit_bzero(s->alarm_header, sizeof s->alarm_header);
+}
+
 /* ------------------------------------------------------------------ */
 /* Defaults + load                                                     */
 /* ------------------------------------------------------------------ */
@@ -94,13 +119,21 @@ static void fill_defaults(Settings *s)
     g_strlcpy(s->alarm_method, "GET", sizeof s->alarm_method);
 }
 
-/* Read a raw string param into dst if valid; otherwise leave dst unchanged. */
+/* "none" or a strict decimal 0..65535. */
+static bool input_port_ok(const char *v)
+{
+    char err[64];
+    return !strcmp(v, "none") ||
+           (v[0] && validate_numeric_str(v, 0, 65535, P_INPUT, err, sizeof err));
+}
+
 static void load_str(const char *name, const char *dflt,
                      char *dst, size_t dst_len)
 {
     char *v = config_get_string(name, dflt);
     g_strlcpy(dst, v ? v : "", dst_len);
-    free(v);
+    if (v) explicit_bzero(v, strlen(v));
+    g_free(v);
 }
 
 static void load_from_store(Settings *s)
@@ -123,7 +156,10 @@ static void load_from_store(Settings *s)
 
     load_str(P_INPUT, "none", tmp, sizeof tmp);
     if (!tmp[0]) g_strlcpy(tmp, "none", sizeof tmp);
-    g_strlcpy(s->input_port, tmp, sizeof s->input_port);
+    if (input_port_ok(tmp))
+        g_strlcpy(s->input_port, tmp, sizeof s->input_port);
+    else
+        syslog(LOG_WARNING, "antitailgate: ignoring invalid %s '%s'", P_INPUT, tmp);
 
     load_str(P_TYPE, "none", tmp, sizeof tmp);
     alarm_type_from_str(tmp, &s->alarm_type);
@@ -135,7 +171,7 @@ static void load_from_store(Settings *s)
     } else {
         char *legacy = config_get_string(P_INSECURE, "false");
         s->alarm_tls = (legacy && !strcmp(legacy, "true")) ? TLS_HTTP : TLS_VERIFY;
-        free(legacy);
+        g_free(legacy);
     }
 
     load_str(P_HOST, "", tmp, sizeof tmp);
@@ -175,6 +211,7 @@ static void load_from_store(Settings *s)
     load_str(P_HEADER, "", tmp, sizeof tmp);
     if (validate_header(tmp, P_HEADER, err, sizeof err))
         g_strlcpy(s->alarm_header, tmp, sizeof s->alarm_header);
+    explicit_bzero(tmp, sizeof tmp);
 }
 
 /* ------------------------------------------------------------------ */
@@ -183,29 +220,26 @@ static void load_from_store(Settings *s)
 
 static gboolean resub_aoa_idle(gpointer data)
 {
-    char *id = data;
-    event_subscriber_resubscribe(id);  /* idempotent; no-op if unchanged */
-    g_free(id);
+    event_subscriber_resubscribe((const char *)data);  /* idempotent */
     return G_SOURCE_REMOVE;
 }
 
 static gboolean resub_input_idle(gpointer data)
 {
-    char *port = data;
-    input_trigger_resubscribe(port);   /* idempotent; no-op if unchanged */
-    g_free(port);
+    input_trigger_resubscribe((const char *)data);     /* idempotent */
     return G_SOURCE_REMOVE;
 }
 
-/* Called while holding no lock.  Schedules the resubscribe on the main loop
- * so AXEvent handlers are only ever touched from the dispatch thread. */
+/* Schedules the resubscribe on the main loop so AXEvent handlers are only
+ * ever touched from the dispatch thread.  The destroy notify frees the copy
+ * even if the loop has already quit and the idle never runs. */
 static void marshal_resub_aoa(const char *id)
 {
-    g_idle_add(resub_aoa_idle, g_strdup(id));
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, resub_aoa_idle, g_strdup(id), g_free);
 }
 static void marshal_resub_input(const char *port)
 {
-    g_idle_add(resub_input_idle, g_strdup(port));
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, resub_input_idle, g_strdup(port), g_free);
 }
 
 /* ------------------------------------------------------------------ */
@@ -225,12 +259,16 @@ static void on_param_changed(const gchar *name, const gchar *value, gpointer dat
     const char *v = value ? value : "";
     char err[128];
     bool resub_aoa = false, resub_input = false;
+    int  new_ttl = 0;
     char new_aoa[65] = "", new_port[16] = "";
 
     g_mutex_lock(&g_settings_lock);
     if (!strcmp(n, P_TTL)) {
         long t = g_ascii_strtoll(v, NULL, 10);
-        if (t >= 1 && t <= 3600) g_settings.token_ttl = (int)t;
+        if (t >= 1 && t <= 3600 && t != g_settings.token_ttl) {
+            g_settings.token_ttl = (int)t;
+            new_ttl = (int)t;
+        }
     } else if (!strcmp(n, P_CLEAR)) {
         long t = g_ascii_strtoll(v, NULL, 10);
         if (t >= 1 && t <= 60) g_settings.alarm_clear_seconds = (int)t;
@@ -243,7 +281,9 @@ static void on_param_changed(const gchar *name, const gchar *value, gpointer dat
         }
     } else if (!strcmp(n, P_INPUT)) {
         const char *pv = v[0] ? v : "none";
-        if (strcmp(pv, g_settings.input_port) != 0) {
+        if (!input_port_ok(pv)) {
+            syslog(LOG_WARNING, "antitailgate: ignoring invalid %s '%s'", P_INPUT, pv);
+        } else if (strcmp(pv, g_settings.input_port) != 0) {
             g_strlcpy(g_settings.input_port, pv, sizeof g_settings.input_port);
             g_strlcpy(new_port, g_settings.input_port, sizeof new_port);
             resub_input = true;
@@ -284,8 +324,7 @@ static void on_param_changed(const gchar *name, const gchar *value, gpointer dat
     }
     g_mutex_unlock(&g_settings_lock);
 
-    /* Already on the main loop here, but marshalling keeps one code path
-     * and dedupes against an in-flight idle. */
+    if (new_ttl)     token_set_expiration(new_ttl);
     if (resub_aoa)   marshal_resub_aoa(new_aoa);
     if (resub_input) marshal_resub_input(new_port);
 }
@@ -315,19 +354,19 @@ static void register_callbacks(void)
 
 void settings_init(void)
 {
-    g_mutex_init(&g_settings_lock);
     g_ax = config_ax_parameter();
     g_mutex_lock(&g_settings_lock);
     load_from_store(&g_settings);
     g_ready = true;
+    Settings s = g_settings;
     g_mutex_unlock(&g_settings_lock);
     register_callbacks();
     syslog(LOG_INFO,
            "antitailgate: settings loaded (TTL=%d, scenario=%s, input=%s, "
            "alarm=%s, tls=%s)",
-           g_settings.token_ttl, g_settings.aoa_scenario_id,
-           g_settings.input_port, alarm_type_to_str(g_settings.alarm_type),
-           alarm_tls_to_str(g_settings.alarm_tls));
+           s.token_ttl, s.aoa_scenario_id, s.input_port,
+           alarm_type_to_str(s.alarm_type), alarm_tls_to_str(s.alarm_tls));
+    settings_wipe(&s);
 }
 
 void settings_get(Settings *out)
@@ -339,6 +378,14 @@ void settings_get(Settings *out)
         fill_defaults(out);
     }
     g_mutex_unlock(&g_settings_lock);
+}
+
+int settings_alarm_clear_seconds(void)
+{
+    g_mutex_lock(&g_settings_lock);
+    int v = g_ready ? g_settings.alarm_clear_seconds : 2;
+    g_mutex_unlock(&g_settings_lock);
+    return (v < 1) ? 1 : (v > 60 ? 60 : v);
 }
 
 void settings_to_json(GString *out)
@@ -375,9 +422,38 @@ void settings_to_json(GString *out)
                            s.alarm_header[0] ? "true" : "false");
     g_string_append_printf(out, "\"AlarmActionPinConfigured\":%s}",
                            s.alarm_pin[0] ? "true" : "false");
+    settings_wipe(&s);
 }
 
-/* Validate one present field into tmp; return 1 ok, 0 absent, -1 error. */
+/* scheme://authority the configured action would actually talk to; "" when
+ * no action.  Stored secrets are bound to this: they are only ever sent to
+ * the origin they were entered for. */
+static void effective_origin(const Settings *s, char *out, size_t len)
+{
+    out[0] = '\0';
+    switch (s->alarm_type) {
+        case ALARM_VIRTUAL_INPUT:
+        case ALARM_A9210_OUTPUT:
+            snprintf(out, len, "%s://%s",
+                     s->alarm_tls == TLS_HTTP ? "http" : "https", s->alarm_host);
+            break;
+        case ALARM_CUSTOM_HTTP: {
+            const char *se = strstr(s->alarm_url, "://");
+            if (!se) break;
+            const char *end = strpbrk(se + 3, "/?#");
+            size_t n = end ? (size_t)(end - s->alarm_url) : strlen(s->alarm_url);
+            if (n >= len) n = len - 1;
+            memcpy(out, s->alarm_url, n);
+            out[n] = '\0';
+            for (char *c = out; *c; c++) *c = g_ascii_tolower(*c);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+/* Validate one present field into dst; return 1 ok, 0 absent, -1 error. */
 static int apply_str(const JsonObject *req, const char *key,
                      bool (*vfn)(const char *, const char *, char *, size_t),
                      char *dst, size_t dst_len, char *err, size_t err_len)
@@ -390,56 +466,156 @@ static int apply_str(const JsonObject *req, const char *key,
     return 1;
 }
 
-bool settings_apply(const JsonObject *req, GString *updated,
-                    char *err, size_t err_len)
+/* Keep-if-blank secret: a non-empty value replaces, "" / absent keeps, the
+ * clear flag wipes.  Returns -1 on error, else sets supplied / cleared. */
+static int apply_secret(const JsonObject *req, const char *key, const char *clear_key,
+                        bool (*vfn)(const char *, const char *, char *, size_t),
+                        char *dst, size_t dst_len, bool *supplied, bool *cleared,
+                        char *err, size_t err_len)
+{
+    *supplied = *cleared = false;
+    const char *v = NULL;
+    int rr = json_get_str(req, key, &v, err, err_len);
+    if (rr < 0) return -1;
+    if (rr == 1 && v[0]) {
+        if (!vfn(v, key, err, err_len)) return -1;
+        g_strlcpy(dst, v, dst_len);
+        *supplied = true;
+    }
+    bool want_clear = false;
+    rr = json_get_bool(req, clear_key, &want_clear, err, err_len);
+    if (rr < 0) return -1;
+    if (rr == 1 && want_clear) {
+        if (*supplied) {
+            snprintf(err, err_len, "Both %s and %s given", key, clear_key);
+            return -1;
+        }
+        explicit_bzero(dst, dst_len);
+        *cleared = true;
+    }
+    return 0;
+}
+
+static bool validate_pass(const char *v, const char *f, char *e, size_t el)
+{
+    return validate_text(v, 127, f, e, el);
+}
+
+/* Cross-field rules on the would-be configuration. */
+static bool check_consistency(const Settings *cur, const Settings *nw,
+                              bool pass_supplied, bool pass_cleared,
+                              bool hdr_supplied, bool hdr_cleared,
+                              char *err, size_t err_len)
+{
+    if (nw->alarm_type == ALARM_NONE)
+        return true;
+
+    if (nw->alarm_tls == TLS_PIN && !nw->alarm_pin[0]) {
+        snprintf(err, err_len, "TLS mode 'pin' requires %s (sha256//...)", P_PIN);
+        return false;
+    }
+    if (nw->alarm_type == ALARM_CUSTOM_HTTP) {
+        bool is_https = g_ascii_strncasecmp(nw->alarm_url, "https://", 8) == 0;
+        if (nw->alarm_tls == TLS_HTTP && is_https) {
+            snprintf(err, err_len, "TLS mode 'http' with an https:// URL would "
+                     "disable certificate checks; choose verify, pin, or noverify");
+            return false;
+        }
+        if (nw->alarm_tls != TLS_HTTP && nw->alarm_url[0] && !is_https) {
+            snprintf(err, err_len, "URL is http:// but TLS mode is not 'http'");
+            return false;
+        }
+    }
+
+    /* Secret binding: re-pointing the action somewhere else (new origin),
+     * weakening its TLS, or swapping the pinned key must not silently carry
+     * a stored credential to the new peer.  Otherwise an admin (who cannot
+     * read the password back) could exfiltrate it to a server they control. */
+    char o_cur[300], o_nw[300];
+    effective_origin(cur, o_cur, sizeof o_cur);
+    effective_origin(nw, o_nw, sizeof o_nw);
+    bool rebound = strcmp(o_cur, o_nw) != 0 ||
+                   tls_rank(nw->alarm_tls) < tls_rank(cur->alarm_tls) ||
+                   (nw->alarm_tls == TLS_PIN && strcmp(cur->alarm_pin, nw->alarm_pin) != 0);
+    if (!rebound)
+        return true;
+    if (cur->alarm_pass[0] && !pass_supplied && !pass_cleared) {
+        snprintf(err, err_len, "Changing the alarm destination or its TLS "
+                 "settings requires re-entering %s (or setting %s)",
+                 P_PASS, K_CLEAR_PASS);
+        return false;
+    }
+    if (nw->alarm_type == ALARM_CUSTOM_HTTP && cur->alarm_header[0] &&
+        !hdr_supplied && !hdr_cleared) {
+        snprintf(err, err_len, "Changing the alarm destination or its TLS "
+                 "settings requires re-entering %s (or setting %s)",
+                 P_HEADER, K_CLEAR_HEADER);
+        return false;
+    }
+    return true;
+}
+
+/* Copy only the fields that differ between a and b into the live snapshot,
+ * so a concurrent param.cgi write to an untouched field is not reverted. */
+static void commit_changed_locked(const Settings *a, const Settings *b)
+{
+#define C_INT(f) if (a->f != b->f) g_settings.f = b->f
+#define C_STR(f) if (strcmp(a->f, b->f) != 0) g_strlcpy(g_settings.f, b->f, sizeof g_settings.f)
+    C_INT(token_ttl); C_INT(alarm_clear_seconds); C_INT(alarm_type); C_INT(alarm_tls);
+    C_STR(aoa_scenario_id); C_STR(input_port); C_STR(alarm_host); C_STR(alarm_port);
+    C_STR(alarm_duration); C_STR(alarm_user); C_STR(alarm_pass); C_STR(alarm_pin);
+    C_STR(alarm_url); C_STR(alarm_method); C_STR(alarm_payload); C_STR(alarm_header);
+#undef C_INT
+#undef C_STR
+}
+
+static bool settings_apply_locked(const JsonObject *req, GString *updated,
+                                  char *err, size_t err_len,
+                                  Settings *cur, Settings *nw)
 {
     static const char *const allowed[] = {
         P_TTL, P_AOA, P_INPUT, P_CLEAR, P_TYPE, P_TLS, P_HOST, P_PORT,
         P_DURATION, P_USER, P_PASS, P_PIN, P_URL, P_METHOD, P_PAYLOAD,
-        P_HEADER, "AlarmActionClearPass", "AlarmActionClearHeader", NULL
+        P_HEADER, K_CLEAR_PASS, K_CLEAR_HEADER, K_CLEAR_PIN, NULL
     };
     if (!json_object_only_keys(req, allowed, err, err_len))
         return false;
 
-    Settings cur;
-    settings_get(&cur);
-    Settings nw = cur;
-    bool clear_pass = false;
+    settings_get(cur);
+    *nw = *cur;
 
     /* ---- Phase 1: validate everything into nw; persist nothing yet ---- */
     int r;
 
-    r = json_get_int(req, P_TTL, 1, 3600, &nw.token_ttl, err, err_len);
+    r = json_get_int(req, P_TTL, 1, 3600, &nw->token_ttl, err, err_len);
     if (r < 0) return false;
 
-    r = json_get_int(req, P_CLEAR, 1, 60, &nw.alarm_clear_seconds, err, err_len);
+    r = json_get_int(req, P_CLEAR, 1, 60, &nw->alarm_clear_seconds, err, err_len);
     if (r < 0) return false;
 
     r = apply_str(req, P_AOA, validate_scenario_id,
-                  nw.aoa_scenario_id, sizeof nw.aoa_scenario_id, err, err_len);
+                  nw->aoa_scenario_id, sizeof nw->aoa_scenario_id, err, err_len);
     if (r < 0) return false;
 
-    /* input port: "none" or a decimal; empty becomes "none" */
-    {
+    {   /* input port: "none" or a decimal; empty becomes "none" */
         const char *v = NULL;
         int rr = json_get_scalar_str(req, P_INPUT, &v, err, err_len);
         if (rr < 0) return false;
         if (rr == 1) {
-            if (!v[0] || !strcmp(v, "none")) {
-                g_strlcpy(nw.input_port, "none", sizeof nw.input_port);
-            } else if (validate_numeric_str(v, 0, 65535, P_INPUT, err, err_len)) {
-                g_strlcpy(nw.input_port, v, sizeof nw.input_port);
-            } else {
+            const char *pv = v[0] ? v : "none";
+            if (!input_port_ok(pv)) {
+                snprintf(err, err_len, "Field '%s' must be \"none\" or a port index "
+                         "0-65535", P_INPUT);
                 return false;
             }
+            g_strlcpy(nw->input_port, pv, sizeof nw->input_port);
         }
     }
-
     {
         const char *v = NULL;
         int rr = json_get_scalar_str(req, P_TYPE, &v, err, err_len);
         if (rr < 0) return false;
-        if (rr == 1 && !alarm_type_from_str(v, &nw.alarm_type)) {
+        if (rr == 1 && !alarm_type_from_str(v, &nw->alarm_type)) {
             snprintf(err, err_len, "Field '%s' must be none, virtual_input, "
                      "a9210_output, or custom_http", P_TYPE);
             return false;
@@ -449,137 +625,148 @@ bool settings_apply(const JsonObject *req, GString *updated,
         const char *v = NULL;
         int rr = json_get_scalar_str(req, P_TLS, &v, err, err_len);
         if (rr < 0) return false;
-        if (rr == 1 && !alarm_tls_from_str(v, &nw.alarm_tls)) {
+        if (rr == 1 && !alarm_tls_from_str(v, &nw->alarm_tls)) {
             snprintf(err, err_len, "Field '%s' must be verify, pin, noverify, "
                      "or http", P_TLS);
             return false;
         }
     }
 
-    r = apply_str(req, P_HOST, validate_host, nw.alarm_host, sizeof nw.alarm_host, err, err_len);
+    r = apply_str(req, P_HOST, validate_host, nw->alarm_host, sizeof nw->alarm_host, err, err_len);
     if (r < 0) return false;
 
-    { const char *v=NULL; int rr=json_get_scalar_str(req,P_PORT,&v,err,err_len);
-      if (rr<0) return false;
-      if (rr==1){ if(!validate_numeric_str(v,1,65535,P_PORT,err,err_len)) return false;
-                  if(v[0]) g_strlcpy(nw.alarm_port,v,sizeof nw.alarm_port);} }
-
-    { const char *v=NULL; int rr=json_get_scalar_str(req,P_DURATION,&v,err,err_len);
-      if (rr<0) return false;
-      if (rr==1){ if(!validate_numeric_str(v,1,3600,P_DURATION,err,err_len)) return false;
-                  if(v[0]) g_strlcpy(nw.alarm_duration,v,sizeof nw.alarm_duration);} }
-
-    r = apply_str(req, P_USER, NULL, nw.alarm_user, sizeof nw.alarm_user, err, err_len);
-    if (r < 0) return false;
-    if (json_object_get(req, P_USER) &&
-        !validate_text(nw.alarm_user, 127, P_USER, err, err_len)) return false;
-
-    r = apply_str(req, P_PIN, validate_pinned_key, nw.alarm_pin, sizeof nw.alarm_pin, err, err_len);
-    if (r < 0) return false;
-
-    r = apply_str(req, P_URL, validate_url, nw.alarm_url, sizeof nw.alarm_url, err, err_len);
-    if (r < 0) return false;
-
-    { const char *v=NULL; int rr=json_get_scalar_str(req,P_METHOD,&v,err,err_len);
-      if (rr<0) return false;
-      if (rr==1){ if(strcmp(v,"GET")&&strcmp(v,"POST")&&strcmp(v,"PUT")){
-                    snprintf(err,err_len,"Field '%s' must be GET, POST, or PUT",P_METHOD); return false;}
-                  g_strlcpy(nw.alarm_method,v,sizeof nw.alarm_method);} }
-
-    r = apply_str(req, P_PAYLOAD, NULL, nw.alarm_payload, sizeof nw.alarm_payload, err, err_len);
-    if (r < 0) return false;
-    if (json_object_get(req, P_PAYLOAD) &&
-        !validate_text(nw.alarm_payload, 1023, P_PAYLOAD, err, err_len)) return false;
-
-    /* Secrets (password, header): keep-if-blank.  Only overwrite when a
-     * non-empty value is supplied; an explicit Clear flag wipes.  This is
-     * why a plain Save with blank secret fields never erases them. */
     {
         const char *v = NULL;
-        int rr = json_get_str(req, P_PASS, &v, err, err_len);
+        int rr = json_get_scalar_str(req, P_PORT, &v, err, err_len);
         if (rr < 0) return false;
-        if (rr == 1 && v[0]) {
-            if (!validate_text(v, 127, P_PASS, err, err_len)) return false;
-            g_strlcpy(nw.alarm_pass, v, sizeof nw.alarm_pass);
+        if (rr == 1) {
+            if (!validate_numeric_str(v, 1, 65535, P_PORT, err, err_len)) return false;
+            if (v[0]) g_strlcpy(nw->alarm_port, v, sizeof nw->alarm_port);
         }
-        bool want_clear = false;
-        rr = json_get_bool(req, "AlarmActionClearPass", &want_clear, err, err_len);
+    }
+    {
+        const char *v = NULL;
+        int rr = json_get_scalar_str(req, P_DURATION, &v, err, err_len);
         if (rr < 0) return false;
-        if (rr == 1 && want_clear) { nw.alarm_pass[0] = '\0'; clear_pass = true; }
-
-        v = NULL;
-        rr = json_get_str(req, P_HEADER, &v, err, err_len);
-        if (rr < 0) return false;
-        if (rr == 1 && v[0]) {
-            if (!validate_header(v, P_HEADER, err, err_len)) return false;
-            g_strlcpy(nw.alarm_header, v, sizeof nw.alarm_header);
+        if (rr == 1) {
+            if (!validate_numeric_str(v, 1, 3600, P_DURATION, err, err_len)) return false;
+            if (v[0]) g_strlcpy(nw->alarm_duration, v, sizeof nw->alarm_duration);
         }
-        want_clear = false;
-        rr = json_get_bool(req, "AlarmActionClearHeader", &want_clear, err, err_len);
+    }
+
+    r = apply_str(req, P_USER, NULL, nw->alarm_user, sizeof nw->alarm_user, err, err_len);
+    if (r < 0) return false;
+    if (r == 1 && !validate_text(nw->alarm_user, 127, P_USER, err, err_len)) return false;
+
+    r = apply_str(req, P_URL, validate_url, nw->alarm_url, sizeof nw->alarm_url, err, err_len);
+    if (r < 0) return false;
+
+    {
+        const char *v = NULL;
+        int rr = json_get_scalar_str(req, P_METHOD, &v, err, err_len);
         if (rr < 0) return false;
-        if (rr == 1 && want_clear) nw.alarm_header[0] = '\0';
+        if (rr == 1) {
+            if (strcmp(v, "GET") && strcmp(v, "POST") && strcmp(v, "PUT")) {
+                snprintf(err, err_len, "Field '%s' must be GET, POST, or PUT", P_METHOD);
+                return false;
+            }
+            g_strlcpy(nw->alarm_method, v, sizeof nw->alarm_method);
+        }
     }
 
-    /* ---- Phase 2: persist only what changed, refresh snapshot ---- */
-#define CHANGED_STR(field, pname) \
-    (strcmp(cur.field, nw.field) != 0)
-#define PERSIST(cond, pname, val) do { \
-        if (cond) { \
-            if (config_set(pname, val)) \
-                g_string_append_printf(updated, "%s\"%s\"", updated->len ? "," : "", pname); \
-            else \
-                snprintf(err, err_len, "Failed to persist %s", pname); \
-        } \
-    } while (0)
+    r = apply_str(req, P_PAYLOAD, NULL, nw->alarm_payload, sizeof nw->alarm_payload, err, err_len);
+    if (r < 0) return false;
+    if (r == 1 && !validate_text(nw->alarm_payload, 1023, P_PAYLOAD, err, err_len)) return false;
 
-    char ibuf[16];
-    if (cur.token_ttl != nw.token_ttl) {
-        snprintf(ibuf, sizeof ibuf, "%d", nw.token_ttl);
-        PERSIST(true, P_TTL, ibuf);
-    }
-    if (cur.alarm_clear_seconds != nw.alarm_clear_seconds) {
-        snprintf(ibuf, sizeof ibuf, "%d", nw.alarm_clear_seconds);
-        PERSIST(true, P_CLEAR, ibuf);
-    }
-    PERSIST(CHANGED_STR(aoa_scenario_id,P_AOA), P_AOA, nw.aoa_scenario_id);
-    PERSIST(CHANGED_STR(input_port,P_INPUT), P_INPUT, nw.input_port);
-    if (cur.alarm_type != nw.alarm_type)
-        PERSIST(true, P_TYPE, alarm_type_to_str(nw.alarm_type));
-    if (cur.alarm_tls != nw.alarm_tls)
-        PERSIST(true, P_TLS, alarm_tls_to_str(nw.alarm_tls));
-    PERSIST(CHANGED_STR(alarm_host,P_HOST), P_HOST, nw.alarm_host);
-    PERSIST(CHANGED_STR(alarm_port,P_PORT), P_PORT, nw.alarm_port);
-    PERSIST(CHANGED_STR(alarm_duration,P_DURATION), P_DURATION, nw.alarm_duration);
-    PERSIST(CHANGED_STR(alarm_user,P_USER), P_USER, nw.alarm_user);
-    PERSIST(CHANGED_STR(alarm_pin,P_PIN), P_PIN, nw.alarm_pin);
-    PERSIST(CHANGED_STR(alarm_url,P_URL), P_URL, nw.alarm_url);
-    PERSIST(CHANGED_STR(alarm_method,P_METHOD), P_METHOD, nw.alarm_method);
-    PERSIST(CHANGED_STR(alarm_payload,P_PAYLOAD), P_PAYLOAD, nw.alarm_payload);
-    PERSIST(CHANGED_STR(alarm_header,P_HEADER), P_HEADER, nw.alarm_header);
-    if (strcmp(cur.alarm_pass, nw.alarm_pass) != 0) {
-        PERSIST(true, P_PASS, nw.alarm_pass);
-        if (clear_pass)
-            g_string_append_printf(updated, "%s\"AlarmActionClearPass\"",
-                                   updated->len ? "," : "");
-    }
-#undef PERSIST
-#undef CHANGED_STR
+    /* Keep-if-blank secrets and the pin: a plain Save from a form whose
+     * secret inputs are blank must never erase them. */
+    bool pass_sup, pass_clr, hdr_sup, hdr_clr, pin_sup, pin_clr;
+    if (apply_secret(req, P_PASS, K_CLEAR_PASS, validate_pass,
+                     nw->alarm_pass, sizeof nw->alarm_pass, &pass_sup, &pass_clr,
+                     err, err_len) < 0) return false;
+    if (apply_secret(req, P_HEADER, K_CLEAR_HEADER, validate_header,
+                     nw->alarm_header, sizeof nw->alarm_header, &hdr_sup, &hdr_clr,
+                     err, err_len) < 0) return false;
+    if (apply_secret(req, P_PIN, K_CLEAR_PIN, validate_pinned_key,
+                     nw->alarm_pin, sizeof nw->alarm_pin, &pin_sup, &pin_clr,
+                     err, err_len) < 0) return false;
+
+    if (!check_consistency(cur, nw, pass_sup, pass_clr, hdr_sup, hdr_clr, err, err_len))
+        return false;
+
+    /* ---- Phase 2: persist changed fields.  A field that fails to persist
+     * is reverted in nw so the snapshot never claims a value AXParameter
+     * does not hold; the request then fails with 500. ---- */
+    const char *failed = NULL;
+#define ADD_UPDATED(pname) \
+    g_string_append_printf(updated, "%s\"%s\"", updated->len ? "," : "", pname)
+#define P_STR(field, pname) do { \
+        if (strcmp(cur->field, nw->field) != 0) { \
+            if (config_set(pname, nw->field)) ADD_UPDATED(pname); \
+            else { g_strlcpy(nw->field, cur->field, sizeof nw->field); failed = pname; } \
+        } } while (0)
+#define P_INT(field, pname, tostr) do { \
+        if (cur->field != nw->field) { \
+            if (config_set(pname, tostr)) ADD_UPDATED(pname); \
+            else { nw->field = cur->field; failed = pname; } \
+        } } while (0)
+
+    char ttl_s[16], clr_s[16];
+    snprintf(ttl_s, sizeof ttl_s, "%d", nw->token_ttl);
+    snprintf(clr_s, sizeof clr_s, "%d", nw->alarm_clear_seconds);
+    P_INT(token_ttl, P_TTL, ttl_s);
+    P_INT(alarm_clear_seconds, P_CLEAR, clr_s);
+    P_STR(aoa_scenario_id, P_AOA);
+    P_STR(input_port, P_INPUT);
+    P_INT(alarm_type, P_TYPE, alarm_type_to_str(nw->alarm_type));
+    P_INT(alarm_tls, P_TLS, alarm_tls_to_str(nw->alarm_tls));
+    P_STR(alarm_host, P_HOST);
+    P_STR(alarm_port, P_PORT);
+    P_STR(alarm_duration, P_DURATION);
+    P_STR(alarm_user, P_USER);
+    P_STR(alarm_url, P_URL);
+    P_STR(alarm_method, P_METHOD);
+    P_STR(alarm_payload, P_PAYLOAD);
+    P_STR(alarm_pin, P_PIN);
+    P_STR(alarm_header, P_HEADER);
+    P_STR(alarm_pass, P_PASS);
+#undef P_INT
+#undef P_STR
+#undef ADD_UPDATED
 
     /* Refresh the snapshot directly so a GET right after this POST is
      * current, without waiting for the deferred change callback. */
     g_mutex_lock(&g_settings_lock);
-    bool aoa_changed   = strcmp(g_settings.aoa_scenario_id, nw.aoa_scenario_id) != 0;
-    bool input_changed = strcmp(g_settings.input_port, nw.input_port) != 0;
-    g_settings = nw;
+    commit_changed_locked(cur, nw);
     g_mutex_unlock(&g_settings_lock);
 
-    if (aoa_changed)   marshal_resub_aoa(nw.aoa_scenario_id);
-    if (input_changed) marshal_resub_input(nw.input_port);
+    if (cur->token_ttl != nw->token_ttl)
+        token_set_expiration(nw->token_ttl);
+    if (strcmp(cur->aoa_scenario_id, nw->aoa_scenario_id) != 0)
+        marshal_resub_aoa(nw->aoa_scenario_id);
+    if (strcmp(cur->input_port, nw->input_port) != 0)
+        marshal_resub_input(nw->input_port);
 
-    /* Zero the stack copies that held the password. */
-    explicit_bzero(cur.alarm_pass, sizeof cur.alarm_pass);
-    explicit_bzero(nw.alarm_pass, sizeof nw.alarm_pass);
+    if (failed) {
+        snprintf(err, err_len, "Failed to persist %s (other changes saved)", failed);
+        syslog(LOG_ERR, "antitailgate: %s", err);
+        return false;
+    }
     return true;
+}
+
+int settings_apply(const JsonObject *req, GString *updated,
+                   char *err, size_t err_len)
+{
+    Settings cur, nw;
+    g_mutex_lock(&g_apply_lock);
+    err[0] = '\0';
+    bool ok = settings_apply_locked(req, updated, err, err_len, &cur, &nw);
+    g_mutex_unlock(&g_apply_lock);
+    settings_wipe(&cur);
+    settings_wipe(&nw);
+    if (ok) return 200;
+    return (strncmp(err, "Failed to persist", 17) == 0) ? 500 : 400;
 }
 
 void settings_reset_defaults(void)
@@ -587,6 +774,7 @@ void settings_reset_defaults(void)
     Settings d;
     fill_defaults(&d);
 
+    g_mutex_lock(&g_apply_lock);
     config_set(P_TTL, "7");
     config_set(P_AOA, "1");
     config_set(P_INPUT, "none");
@@ -605,21 +793,27 @@ void settings_reset_defaults(void)
     config_set(P_HEADER, "");
 
     g_mutex_lock(&g_settings_lock);
+    settings_wipe(&g_settings);
     g_settings = d;
     g_mutex_unlock(&g_settings_lock);
+    g_mutex_unlock(&g_apply_lock);
 
+    token_set_expiration(d.token_ttl);
     marshal_resub_aoa("1");
     marshal_resub_input("none");
 }
 
 bool settings_build_alarm_urls(const Settings *s,
                                char *url, size_t url_len,
-                               char *deactivate_url, size_t deact_len,
                                char *err, size_t err_len)
 {
     url[0] = '\0';
-    if (deactivate_url) deactivate_url[0] = '\0';
     const char *scheme = (s->alarm_tls == TLS_HTTP) ? "http" : "https";
+
+    if (s->alarm_type != ALARM_NONE && s->alarm_tls == TLS_PIN && !s->alarm_pin[0]) {
+        snprintf(err, err_len, "TLS mode 'pin' but no pinned key is configured");
+        return false;
+    }
 
     if (s->alarm_type == ALARM_VIRTUAL_INPUT) {
         if (!s->alarm_host[0]) { snprintf(err, err_len, "virtual_input requires a host"); return false; }
@@ -644,8 +838,13 @@ bool settings_build_alarm_urls(const Settings *s,
     }
     if (s->alarm_type == ALARM_CUSTOM_HTTP) {
         if (!s->alarm_url[0]) { snprintf(err, err_len, "custom_http requires a URL"); return false; }
-        if (s->alarm_tls != TLS_HTTP && strncmp(s->alarm_url, "http://", 7) == 0) {
+        bool is_https = g_ascii_strncasecmp(s->alarm_url, "https://", 8) == 0;
+        if (s->alarm_tls != TLS_HTTP && !is_https) {
             snprintf(err, err_len, "URL is http:// but TLS mode is not 'http'");
+            return false;
+        }
+        if (s->alarm_tls == TLS_HTTP && is_https) {
+            snprintf(err, err_len, "TLS mode 'http' with an https:// URL");
             return false;
         }
         g_strlcpy(url, s->alarm_url, url_len);

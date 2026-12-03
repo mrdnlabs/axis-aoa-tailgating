@@ -14,7 +14,7 @@ The application subscribes natively to AXIS Object Analytics (AOA) line crossing
 The application SHALL subscribe to AXIS Object Analytics line crossing events via the AXEvent API using a GLib GMainLoop. The AOA scenario ID SHALL be configurable (default: 1).
 
 ### FR-002: Badge Read HTTP Endpoint
-The application SHALL expose an HTTP endpoint (`/badge-read`) accepting POST requests on port 8080. A successful request SHALL create one access token.
+The application SHALL expose an HTTP endpoint (`/local/antitailgate/ingest/badge-read`, operator role, via the device's authenticated reverse proxy) accepting POST requests. A successful request SHALL create one access token. Cross-site browser requests SHALL be rejected.
 
 ### FR-003: Access Token Creation with Configurable TTL
 When a badge read is received, the application SHALL create an access token with a Time-To-Live (TTL) configurable via the `TokenExpirationSeconds` parameter (default: 7 seconds). Tokens are held in a FIFO queue.
@@ -32,7 +32,7 @@ When a tailgating alarm is detected, the application SHALL publish a stateful Ax
 All configuration parameters SHALL persist across application restarts and device reboots using the AXParameter API.
 
 ### FR-008: Web UI via Embedded Server and Apache Reverse Proxy
-The application SHALL serve a web interface. Static HTML/CSS/JS files SHALL be served by Apache at `/local/antitailgate/`. Dynamic API calls SHALL be handled by an embedded CivetWeb HTTP server on port 8080. The web UI SHALL use the direct port 8080 URL (`http://<camera-ip>:8080`) for API calls rather than relying on the Apache proxy path.
+The application SHALL serve a web interface. Static HTML/CSS/JS files SHALL be served by Apache at `/local/antitailgate/`. Dynamic API calls SHALL be handled by an embedded CivetWeb HTTP server bound to loopback (`127.0.0.1:8080`) and reached only through the Apache reverse proxy, which enforces device authentication and role (admin / operator). There SHALL be no direct network access to the embedded server.
 
 ### FR-009: Dashboard
 The web UI SHALL display a live dashboard showing:

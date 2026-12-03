@@ -5,16 +5,14 @@
 #include <syslog.h>
 #include <time.h>
 
-/* Monotonic seconds since an arbitrary epoch — used for TTL math so an
- * NTP step of the wall clock does not mass-expire the token queue.
- * Wall-clock time_t is still used for HistoryEvent.timestamp because those
- * are shown to users in /admin/status. */
-static int64_t mono_now_sec(void)
+/* Monotonic MICROseconds (g_get_monotonic_time) for TTL math: immune to NTP
+ * steps, and fine-grained so a token minted at x.99 s with TTL=1 lives a full
+ * second (whole-second truncation used to shorten it to ~10 ms).  Wall-clock
+ * time_t is still used for HistoryEvent.timestamp, which users see. */
+#define USEC_PER_SEC G_GINT64_CONSTANT(1000000)
+static int64_t mono_now_us(void)
 {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-        return 0;
-    return (int64_t)ts.tv_sec;
+    return (int64_t)g_get_monotonic_time();
 }
 
 /* ------------------------------------------------------------------ */
@@ -95,10 +93,10 @@ static void update_alarm_locked(uint64_t alarm_id, const char *action_status)
 /* Remove expired tokens in-place. Caller holds mutex. */
 static void expire_locked(void)
 {
-    int64_t now_mono = mono_now_sec();
+    int64_t now_us = mono_now_us();
     int i = 0;
     while (i < g_token_count) {
-        if (g_tokens[i].expiry_mono <= now_mono) {
+        if (g_tokens[i].expiry_mono < now_us) {
             push_event_locked(EVENT_BADGE_READ, OUTCOME_EXPIRED,
                               g_tokens[i].source, g_tokens[i].badge_id);
             /* Remove by shifting */
@@ -135,16 +133,21 @@ int token_add(const char *badge_id, const char *source)
 
     g_mutex_lock(&g_mutex);
 
+    bool dropped = false;
     if (g_token_count >= MAX_TOKENS) {
-        syslog(LOG_WARNING, "antitailgate: token queue full, dropping oldest");
+        /* Record the drop so the history explains the missing token. */
+        push_event_locked(EVENT_BADGE_READ, OUTCOME_EXPIRED,
+                          g_tokens[0].source, g_tokens[0].badge_id);
+        dropped = true;
         memmove(&g_tokens[0], &g_tokens[1],
                 sizeof(Token) * (MAX_TOKENS - 1));
         g_token_count--;
     }
 
+    int ttl = g_expiration_seconds;
     Token *t = &g_tokens[g_token_count++];
     t->id          = g_next_token_id++;
-    t->expiry_mono = mono_now_sec() + g_expiration_seconds;
+    t->expiry_mono = mono_now_us() + (int64_t)ttl * USEC_PER_SEC;
     strncpy(t->badge_id, badge_id ? badge_id : "unknown",
             sizeof(t->badge_id) - 1);
     t->badge_id[sizeof(t->badge_id) - 1] = '\0';
@@ -158,8 +161,11 @@ int token_add(const char *badge_id, const char *source)
     int count = g_token_count;
     g_mutex_unlock(&g_mutex);
 
+    if (dropped)
+        syslog(LOG_WARNING, "antitailgate: token queue full (%d), dropped oldest",
+               MAX_TOKENS);
     syslog(LOG_INFO, "antitailgate: token created (badge=%s, source=%s, TTL=%ds, count=%d)",
-           badge_id ? badge_id : "unknown", src, g_expiration_seconds, count);
+           badge_id ? badge_id : "unknown", src, ttl, count);
     return count;
 }
 
@@ -282,13 +288,20 @@ void token_clear_all(void)
 
 void token_set_expiration(int seconds)
 {
+    if (seconds < 1 || seconds > 3600)
+        return;
     g_mutex_lock(&g_mutex);
+    bool changed = (g_expiration_seconds != seconds);
     g_expiration_seconds = seconds;
     g_mutex_unlock(&g_mutex);
-    syslog(LOG_INFO, "antitailgate: token TTL updated to %ds", seconds);
+    if (changed)
+        syslog(LOG_INFO, "antitailgate: token TTL updated to %ds "
+               "(applies to new tokens)", seconds);
 }
 
 void token_manager_cleanup(void)
 {
-    g_mutex_clear(&g_mutex);
+    /* Deliberately no g_mutex_clear(): the mutex is static storage, and an
+     * alarm worker that outlived the shutdown drain may still call
+     * alarm_record_update().  Clearing it here would be a use-after-free. */
 }

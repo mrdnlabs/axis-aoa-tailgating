@@ -65,25 +65,33 @@ void settings_get(Settings *out);
  * Secrets are emitted as "<name>Configured": bool, never as values. */
 void settings_to_json(GString *out);
 
-/* Two-phase apply of a settings POST.
- *   Phase 1: validate every present field; on any error write nothing,
- *            fill err, return false (caller sends 400 err).
- *   Phase 2: persist changed fields, refresh the snapshot, and (on the main
- *            loop) resubscribe AOA / input only if those values changed.
- * On success, 'updated' is filled with a JSON array body of changed names.
+/* Two-phase apply of a settings POST, serialized against other applies.
+ *   Phase 1: validate every present field and the cross-field rules (pin
+ *            mode needs a pin; stored secrets are bound to the destination
+ *            origin and TLS strength).  On any error nothing is written.
+ *   Phase 2: persist changed fields, refresh the snapshot field-by-field,
+ *            propagate the TTL, and (on the main loop) resubscribe AOA /
+ *            input only if those values changed.
+ * Returns an HTTP status: 200 ok ('updated' = JSON array body of changed
+ * names), 400 validation error, 500 persistence failure (err filled).
  * Runs on a CivetWeb worker thread. */
-bool settings_apply(const JsonObject *req, GString *updated,
-                    char *err, size_t err_len);
+int settings_apply(const JsonObject *req, GString *updated,
+                   char *err, size_t err_len);
 
 /* Reset everything to defaults (used by /admin/reset-defaults). */
 void settings_reset_defaults(void);
 
-/* Build the outbound alarm URL(s) from the snapshot for the current type.
+/* Build the outbound alarm URL from the snapshot for the current type.
  * Returns false if the type is misconfigured (reason in err). */
 bool settings_build_alarm_urls(const Settings *s,
                                char *url, size_t url_len,
-                               char *deactivate_url, size_t deact_len,
                                char *err, size_t err_len);
+
+/* Current AlarmClearSeconds (1..60) without copying secrets. */
+int settings_alarm_clear_seconds(void);
+
+/* Zero the secret fields of a stack copy obtained from settings_get(). */
+void settings_wipe(Settings *s);
 
 const char *alarm_type_to_str(AlarmActionType t);
 const char *alarm_tls_to_str(AlarmTlsMode m);

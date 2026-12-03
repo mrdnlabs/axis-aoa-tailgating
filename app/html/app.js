@@ -4,10 +4,17 @@ const API_BASE    = `/local/antitailgate/admin`;
 const INGEST_BASE = `/local/antitailgate/ingest`;
 const POLL_MS     = 2000;
 
+const ALARM_HOLD_MS = 10000;        /* keep "ALARM" visible this long */
+
 let alarmPassConfigured   = false;
 let alarmHeaderConfigured = false;
+let alarmPinConfigured    = false;
 let clearAlarmPassword    = false;
+let clearAlarmPin         = false;
 let lastAlarmTotal        = null;   /* null until first poll (no false alarm on load) */
+let alarmShownUntil       = 0;
+let configLoaded          = false;  /* settings form populated at least once */
+let configDirty           = false;  /* unsaved edits in the settings form */
 
 /* ------------------------------------------------------------------ */
 /* API helpers                                                         */
@@ -79,11 +86,36 @@ function cell(text, className) {
 
 const pollIndicator = document.getElementById('poll-indicator');
 
-async function pollStatus() {
+/* One request in flight at a time: on a slow link, an interval timer would
+ * stack requests and render them out of order. */
+let pollInFlight = null;
+function pollStatus() {
+  if (pollInFlight) return pollInFlight;
   pollIndicator.classList.add('active');
-  try { renderStatus(await apiFetch('/status')); }
-  catch (e) { console.error('Poll failed:', e); }
-  setTimeout(() => pollIndicator.classList.remove('active'), 300);
+  pollInFlight = apiFetch('/status')
+    .then(renderStatus)
+    .catch(e => console.error('Poll failed:', e))
+    .finally(() => {
+      pollInFlight = null;
+      setTimeout(() => pollIndicator.classList.remove('active'), 300);
+    });
+  return pollInFlight;
+}
+
+function pollLoop() {
+  pollStatus().finally(() => setTimeout(pollLoop, POLL_MS));
+}
+
+function renderHealth(h) {
+  const el = document.getElementById('health-banner');
+  if (!h) { el.hidden = true; return; }
+  const issues = [];
+  if (h.aoa_subscribed === false)
+    issues.push('Not subscribed to the AXIS Object Analytics scenario — line crossings are NOT being detected (retrying). Check the scenario in Settings.');
+  if (h.alarm_event_declared === false)
+    issues.push('The TailgatingAlarm event could not be declared — alarms will not reach action rules or the VMS.');
+  el.textContent = issues.join(' ');
+  el.hidden = issues.length === 0;
 }
 
 function renderStatus(data) {
@@ -98,10 +130,12 @@ function renderStatus(data) {
   const dot = document.getElementById('status-dot');
   const txt = document.getElementById('status-text');
   const alarmTotal = stats.alarms ?? 0;
-  const newAlarm = (lastAlarmTotal !== null && alarmTotal > lastAlarmTotal);
+  if (lastAlarmTotal !== null && alarmTotal > lastAlarmTotal)
+    alarmShownUntil = Date.now() + ALARM_HOLD_MS;
   lastAlarmTotal = alarmTotal;
+  renderHealth(data.health);
 
-  if (newAlarm) {
+  if (Date.now() < alarmShownUntil) {
     dot.className = 'dot alarm';
     txt.textContent = 'ALARM — tailgating detected!';
   } else if (tc > 0) {
@@ -179,6 +213,7 @@ async function clearHistory() {
   try {
     await apiFetch('/clear-history', { method: 'POST' });
     lastAlarmTotal = null;
+    alarmShownUntil = 0;
     showToast('History and tokens cleared', 'success');
     pollStatus();
   } catch { showToast('Clear failed', 'error'); }
@@ -305,12 +340,21 @@ function onTlsChange() {
   document.getElementById('alarm-pin-wrap').style.display = (tls === 'pin') ? '' : 'none';
 }
 
+let testRunning = false;
 async function testAlarmAction() {
+  if (testRunning) return;                  /* no concurrent save+test pairs */
+  testRunning = true;
+  const btn = document.querySelector('[data-action="test-alarm"]');
+  if (btn) btn.disabled = true;
   try {
     await saveConfig(true);                 /* test uses saved config */
     const d = await apiFetch('/test-alarm-action', { method: 'POST' });
     showToast(`Test: ${d.result || d.status}`, d.status === 'ok' ? 'success' : 'error');
   } catch (e) { showToast(`Test failed: ${e.message}`, 'error'); }
+  finally {
+    testRunning = false;
+    if (btn) btn.disabled = false;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -343,11 +387,13 @@ async function loadConfig() {
 
     alarmPassConfigured   = Boolean(d.AlarmActionPassConfigured);
     alarmHeaderConfigured = Boolean(d.AlarmActionHeaderConfigured);
+    alarmPinConfigured    = Boolean(d.AlarmActionPinConfigured);
     clearAlarmPassword = false;
-    document.getElementById('cfg-alarm-pin-status').textContent =
-      d.AlarmActionPinConfigured ? 'A pinned key is saved; leave blank to keep it.' : '';
+    clearAlarmPin = false;
     updateSecretStatus();
     onActionTypeChange();
+    configLoaded = true;
+    configDirty = false;
   } catch { showToast('Failed to load config', 'error'); }
 }
 
@@ -358,11 +404,23 @@ function updateSecretStatus() {
   document.getElementById('cfg-alarm-http-pass-status').textContent = pass;
   document.getElementById('cfg-alarm-header-status').textContent = alarmHeaderConfigured
     ? 'A header is saved. Leave blank to keep it.' : 'No header saved.';
+  document.getElementById('cfg-alarm-pin-status').textContent = alarmPinConfigured
+    ? 'A pinned key is saved. Leave blank to keep it.' : 'No pinned key saved.';
+}
+
+function clearSavedAlarmPin() {
+  clearAlarmPin = true;
+  alarmPinConfigured = false;
+  configDirty = true;
+  document.getElementById('cfg-alarm-pin').value = '';
+  updateSecretStatus();
+  showToast('Saved pinned key will be cleared on save', 'info');
 }
 
 function clearSavedAlarmPassword() {
   clearAlarmPassword = true;
   alarmPassConfigured = false;
+  configDirty = true;
   document.getElementById('cfg-alarm-pass').value = '';
   document.getElementById('cfg-alarm-http-pass').value = '';
   updateSecretStatus();
@@ -380,6 +438,7 @@ async function saveConfig(silent) {
     ? document.getElementById('cfg-alarm-http-user').value
     : document.getElementById('cfg-alarm-user').value;
   const header = document.getElementById('cfg-alarm-header').value;
+  const pin = document.getElementById('cfg-alarm-pin').value.trim();
 
   const body = {
     TokenExpirationSeconds: parseInt(document.getElementById('cfg-ttl').value, 10),
@@ -388,7 +447,6 @@ async function saveConfig(silent) {
     AlarmClearSeconds:      parseInt(document.getElementById('cfg-alarm-clear-seconds').value, 10),
     AlarmActionType:        type,
     AlarmActionTlsMode:     document.getElementById('cfg-alarm-tls').value,
-    AlarmActionPin:         document.getElementById('cfg-alarm-pin').value,
     AlarmActionHost:        document.getElementById('cfg-alarm-host').value,
     AlarmActionPort:        String(document.getElementById('cfg-alarm-port').value),
     AlarmActionDuration:    String(document.getElementById('cfg-alarm-duration').value),
@@ -397,9 +455,13 @@ async function saveConfig(silent) {
     AlarmActionMethod:      document.getElementById('cfg-alarm-method').value,
     AlarmActionPayload:     document.getElementById('cfg-alarm-payload').value,
   };
+  /* Secrets and the pin are keep-if-blank on the server: send them only when
+   * the operator typed a value (or asked to clear). */
   if (pass) body.AlarmActionPass = pass;
   else if (clearAlarmPassword) body.AlarmActionClearPass = true;
   if (header) body.AlarmActionHeader = header;
+  if (pin) body.AlarmActionPin = pin;
+  else if (clearAlarmPin) body.AlarmActionClearPin = true;
 
   try {
     await apiFetch('/config', { method: 'POST', body: JSON.stringify(body) });
@@ -408,10 +470,15 @@ async function saveConfig(silent) {
     if (pass) alarmPassConfigured = true;
     else if (clearAlarmPassword) alarmPassConfigured = false;
     if (header) alarmHeaderConfigured = true;
+    if (pin) alarmPinConfigured = true;
+    else if (clearAlarmPin) alarmPinConfigured = false;
     clearAlarmPassword = false;
+    clearAlarmPin = false;
+    configDirty = false;
     document.getElementById('cfg-alarm-pass').value = '';
     document.getElementById('cfg-alarm-http-pass').value = '';
     document.getElementById('cfg-alarm-header').value = '';
+    document.getElementById('cfg-alarm-pin').value = '';
     updateSecretStatus();
   } catch (e) {
     if (!silent) showToast(`Save failed: ${e.message}`, 'error');
@@ -459,6 +526,7 @@ const ACTIONS = {
   'clear-history': clearHistory,
   'test-alarm': testAlarmAction,
   'clear-pass': clearSavedAlarmPassword,
+  'clear-pin': clearSavedAlarmPin,
   'save-config': () => saveConfig(false),
   'reset-defaults': resetDefaults,
   'copy-url': copyBadgeUrl,
@@ -485,11 +553,21 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
     btn.classList.add('active');
     document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
-    if (btn.dataset.tab === 'settings') { loadConfig(); populateBadgeUrl(); }
+    if (btn.dataset.tab === 'settings') {
+      /* Don't throw away unsaved edits when switching tabs back and forth. */
+      if (!configLoaded || !configDirty) loadConfig();
+      populateBadgeUrl();
+    }
   });
 });
 
+/* Any edit in the settings panel marks the form dirty. */
+const settingsPanel = document.getElementById('tab-settings');
+if (settingsPanel) {
+  settingsPanel.addEventListener('input', () => { configDirty = true; });
+  settingsPanel.addEventListener('change', () => { configDirty = true; });
+}
+
 (function init() {
-  pollStatus();
-  setInterval(pollStatus, POLL_MS);
+  pollLoop();
 })();

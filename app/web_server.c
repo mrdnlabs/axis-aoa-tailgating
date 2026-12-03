@@ -1,9 +1,13 @@
 #include "web_server.h"
+#include "version.h"
 #include "token_manager.h"
 #include "alarm_handler.h"
 #include "event_publisher.h"
+#include "event_subscriber.h"
+#include "input_trigger.h"
 #include "settings.h"
 #include "json_util.h"
+#include "validate.h"
 #include "civetweb.h"
 
 #include <glib.h>
@@ -13,7 +17,6 @@
 #include <syslog.h>
 #include <time.h>
 
-#define APP_VERSION       "1.0.0"
 #define ADMIN_PROXY_PFX   "/local/antitailgate/admin"
 #define INGEST_PROXY_PFX  "/local/antitailgate/ingest"
 #define CSRF_HEADER_NAME  "X-Requested-With"
@@ -73,11 +76,45 @@ static void audit_log(struct mg_connection *conn, const char *action)
            xff ? xff : "-");
 }
 
+/* Cross-site request check for every state-changing endpoint, the operator
+ * badge-read included: a page on another site must not be able to make a
+ * logged-in browser mint tokens (which would let a tailgater through) or
+ * change settings.  Modern browsers send Sec-Fetch-Site on every request;
+ * door controllers / VMS integrations send neither header and pass. */
+static bool reject_cross_site(struct mg_connection *conn)
+{
+    const char *sfs = mg_get_header(conn, "Sec-Fetch-Site");
+    if (sfs && strcmp(sfs, "same-origin") != 0 && strcmp(sfs, "none") != 0) {
+        syslog(LOG_WARNING, "antitailgate: rejected cross-site request (Sec-Fetch-Site=%.32s)",
+               sfs);
+        send_error(conn, 403, "Cross-site request rejected");
+        return true;
+    }
+    /* Older browsers: Origin, when present, must match the host the proxy
+     * was addressed as. */
+    const char *origin = mg_get_header(conn, "Origin");
+    const char *fhost  = mg_get_header(conn, "X-Forwarded-Host");
+    if (!sfs && origin && fhost) {
+        const char *o = strstr(origin, "://");
+        o = o ? o + 3 : origin;
+        /* X-Forwarded-Host may be a comma list; the first entry is the client's. */
+        size_t fl = strcspn(fhost, ", ");
+        if (strlen(o) != fl || g_ascii_strncasecmp(o, fhost, fl) != 0) {
+            syslog(LOG_WARNING, "antitailgate: rejected cross-origin request");
+            send_error(conn, 403, "Cross-origin request rejected");
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Reject a request whose decoded path differs from its cleaned path, i.e.
- * one that used %2e%2e / backslash / encoded-slash tricks to reach a
+ * one that used dot-segments, a backslash, or duplicate slashes to reach a
  * handler Apache would not have authorized for this access level.  Apache
  * authorizes on the raw proxy path; CivetWeb dispatches on the cleaned
- * path; this makes the two agree. */
+ * path; this makes the two agree.  (CivetWeb has already URL-decoded
+ * local_uri_raw by this point, so encoded forms like %2e%2e and %5c are
+ * caught once decoded.) */
 static int begin_request_callback(struct mg_connection *conn)
 {
     const struct mg_request_info *ri = mg_get_request_info(conn);
@@ -116,6 +153,8 @@ static bool require_mutating_request(struct mg_connection *conn, bool require_xr
         send_error(conn, 405, "Method not allowed; POST required");
         return false;
     }
+    if (reject_cross_site(conn))
+        return false;
     const char *ct = mg_get_header(conn, "Content-Type");
     if (!ct || strncasecmp(ct, "application/json", 16) != 0) {
         send_error(conn, 415, "Unsupported Media Type; application/json required");
@@ -159,7 +198,15 @@ static BodyStatus read_body(struct mg_connection *conn, char **out, size_t *out_
         return BODY_READ_ERROR;
     for (;;) {
         if (got == cap) {
-            if (cap >= MAX_BODY_BYTES) { free(buf); return BODY_TOO_LARGE; }
+            if (cap >= MAX_BODY_BYTES) {
+                /* Exactly at the cap is fine; one more byte is not. */
+                char probe;
+                int m = mg_read(conn, &probe, 1);
+                if (m == 0) break;
+                explicit_bzero(buf, got);
+                free(buf);
+                return m < 0 ? BODY_READ_ERROR : BODY_TOO_LARGE;
+            }
             cap = cap * 2 > MAX_BODY_BYTES ? MAX_BODY_BYTES : cap * 2;
             char *nb = realloc(buf, cap + 1);
             if (!nb) { free(buf); return BODY_READ_ERROR; }
@@ -199,6 +246,8 @@ static int handler_badge_read(struct mg_connection *conn, void *cbdata)
         send_error(conn, 405, "Method not allowed; POST required");
         return 405;
     }
+    if (reject_cross_site(conn))
+        return 403;
 
     char badge_id[64] = "";
     char source[64]   = "http";
@@ -228,15 +277,28 @@ static int handler_badge_read(struct mg_connection *conn, void *cbdata)
             send_error(conn, 400, err);
             return 400;
         }
+        /* door/card land in syslog and the history: no control characters
+         * (CR/LF log forging, terminal escapes) and no silent truncation
+         * (which could split a UTF-8 sequence).  Reserved source names
+         * would let a caller impersonate the camera's own triggers. */
         const char *v = NULL;
         int r = json_get_scalar_str(o, "door", &v, err, sizeof err);
-        if (r < 0) { json_object_free(o); send_error(conn, 400, err); return 400; }
+        if (r < 0 || (r == 1 && !validate_text(v, sizeof source - 1, "door", err, sizeof err))) {
+            json_object_free(o); send_error(conn, 400, err); return 400;
+        }
+        if (r == 1 && (!g_ascii_strcasecmp(v, "aoa") || !g_ascii_strncasecmp(v, "IO Port", 7))) {
+            json_object_free(o); send_error(conn, 400, "Field 'door' uses a reserved name");
+            return 400;
+        }
         if (r == 1 && v[0]) g_strlcpy(source, v, sizeof source);
 
         /* Accept "card" or legacy "badge_id". */
-        r = json_get_scalar_str(o, "card", &v, err, sizeof err);
-        if (r == 0) r = json_get_scalar_str(o, "badge_id", &v, err, sizeof err);
-        if (r < 0) { json_object_free(o); send_error(conn, 400, err); return 400; }
+        const char *ck = "card";
+        r = json_get_scalar_str(o, ck, &v, err, sizeof err);
+        if (r == 0) { ck = "badge_id"; r = json_get_scalar_str(o, ck, &v, err, sizeof err); }
+        if (r < 0 || (r == 1 && !validate_text(v, sizeof badge_id - 1, ck, err, sizeof err))) {
+            json_object_free(o); send_error(conn, 400, err); return 400;
+        }
         if (r == 1 && v[0]) g_strlcpy(badge_id, v, sizeof badge_id);
         json_object_free(o);
     }
@@ -287,13 +349,23 @@ static int handler_status(struct mg_connection *conn, void *cbdata)
     TokenStats stats;
     token_get_stats(&stats);
 
+    bool aoa_sub = false;
+    gint64 aoa_last = 0;
+    event_subscriber_health(&aoa_sub, &aoa_last);
+    int io_port = -2;
+    input_trigger_health(&io_port);
+
     GString *buf = g_string_new(NULL);
     g_string_append_printf(buf,
         "{\"token_count\":%d,"
         "\"stats\":{\"badge_reads\":%" G_GUINT64_FORMAT
         ",\"authorized\":%" G_GUINT64_FORMAT
-        ",\"alarms\":%" G_GUINT64_FORMAT "},\"events\":[",
-        stats.token_count, stats.badge_reads, stats.authorized, stats.alarms);
+        ",\"alarms\":%" G_GUINT64_FORMAT "},"
+        "\"health\":{\"aoa_subscribed\":%s,\"aoa_last_event\":%" G_GINT64_FORMAT
+        ",\"io_port\":%d,\"alarm_event_declared\":%s},\"events\":[",
+        stats.token_count, stats.badge_reads, stats.authorized, stats.alarms,
+        aoa_sub ? "true" : "false", aoa_last, io_port,
+        event_publisher_ready() ? "true" : "false");
 
     for (int i = 0; i < ev_count; i++) {
         char ts[32];
@@ -349,7 +421,6 @@ static int handler_config_post(struct mg_connection *conn)
 {
     if (!require_mutating_request(conn, true))
         return 400;
-    audit_log(conn, "config-post");
 
     char *body = NULL;
     size_t blen = 0;
@@ -360,17 +431,20 @@ static int handler_config_post(struct mg_connection *conn)
 
     char err[256] = "";
     JsonObject *o = json_object_parse(body, blen, err, sizeof err);
+    /* The raw body may hold AlarmActionPass / the header in cleartext. */
+    explicit_bzero(body, blen);
     free(body);
     if (!o) { send_error(conn, 400, err); return 400; }
 
     GString *updated = g_string_new(NULL);
-    bool ok = settings_apply(o, updated, err, sizeof err);
+    int code = settings_apply(o, updated, err, sizeof err);
     json_object_free(o);
+    audit_log(conn, code == 200 ? "config-post ok" : "config-post rejected");
 
-    if (!ok) {
+    if (code != 200) {
         g_string_free(updated, TRUE);
-        send_error(conn, 400, err);
-        return 400;
+        send_error(conn, code, err);
+        return code;
     }
     GString *resp = g_string_new("{\"status\":\"ok\",\"updated\":[");
     g_string_append(resp, updated->str);
@@ -422,7 +496,6 @@ static int handler_reset_defaults(struct mg_connection *conn, void *cbdata)
         return 400;
     audit_log(conn, "reset-defaults");
     settings_reset_defaults();
-    token_set_expiration(7);
     token_clear_all();
     history_clear();
     event_publisher_send_alarm(false);

@@ -2,6 +2,9 @@
 
 #include <stdbool.h>
 
+/** Health snapshot (thread-safe): subscribed 0-based port, or -2 if off. */
+void input_trigger_health(int *port);
+
 /**
  * Initialize digital I/O input trigger subscription.
  * port: "1", "2", etc. or "none"/"disabled" to skip.

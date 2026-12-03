@@ -26,8 +26,10 @@ bool alarm_handler_test(char *status, size_t status_len);
 /** Signal in-flight workers to abort (used early in shutdown). */
 void alarm_handler_begin_shutdown(void);
 
-/** Wait up to timeout_ms for in-flight alarm workers to finish. */
-void alarm_handler_drain(int timeout_ms);
+/** Wait up to timeout_ms for in-flight alarm workers to finish.  Returns
+ *  false if any are still running (caller must then skip tearing down the
+ *  modules they use). */
+bool alarm_handler_drain(int timeout_ms);
 
-/** Clean up the alarm handler (drains workers, then curl_global_cleanup). */
+/** curl_global_cleanup, but only if the last drain completed. */
 void alarm_handler_cleanup(void);

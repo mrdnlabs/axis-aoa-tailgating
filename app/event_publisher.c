@@ -8,8 +8,14 @@
 
 static AXEventHandler *g_pub_handler   = NULL;
 static guint           g_declaration_id = 0;
-static bool            g_initialized    = false;
+static gint            g_initialized    = 0;     /* atomic; read off-loop */
 static guint           g_clear_source_id = 0;
+static bool            g_alarm_active    = false; /* main loop only */
+
+bool event_publisher_ready(void)
+{
+    return g_atomic_int_get(&g_initialized) != 0;
+}
 
 /* ------------------------------------------------------------------ */
 /* Init: declare the stateful alarm event                             */
@@ -74,7 +80,7 @@ bool event_publisher_init(void)
     }
 
     ax_event_key_value_set_free(kv);
-    g_initialized = true;
+    g_atomic_int_set(&g_initialized, 1);
     syslog(LOG_INFO,
            "antitailgate: event_publisher: declared TailgatingAlarm event (id=%u)",
            g_declaration_id);
@@ -102,6 +108,7 @@ static void send_event_now(bool active)
         syslog(LOG_WARNING,
                "antitailgate: event_publisher: send_event failed (active=%d)", active);
     } else {
+        g_alarm_active = active;
         syslog(LOG_INFO,
                "antitailgate: TailgatingAlarm event sent (active=%d)", active);
     }
@@ -112,27 +119,18 @@ static void send_event_now(bool active)
 static gboolean clear_alarm_timeout(gpointer user_data)
 {
     (void)user_data;
-
-    if (!g_initialized) {
-        g_clear_source_id = 0;
-        return G_SOURCE_REMOVE;
-    }
-
-    send_event_now(false);
     g_clear_source_id = 0;
+    if (event_publisher_ready())
+        send_event_now(false);
     return G_SOURCE_REMOVE;
 }
 
 static gboolean do_send_event(gpointer data)
 {
-    SendPayload *p = (SendPayload *)data;
+    const SendPayload *p = data;   /* freed by the GDestroyNotify */
 
-    if (!g_initialized) {
-        g_free(p);
+    if (!event_publisher_ready())
         return G_SOURCE_REMOVE;
-    }
-
-    send_event_now(p->active);
 
     if (g_clear_source_id != 0) {
         g_source_remove(g_clear_source_id);
@@ -140,30 +138,32 @@ static gboolean do_send_event(gpointer data)
     }
 
     if (p->active) {
-        Settings s;
-        settings_get(&s);
-        int clear_seconds = s.alarm_clear_seconds;
-        if (clear_seconds < 1)
-            clear_seconds = 1;
-        if (clear_seconds > 60)
-            clear_seconds = 60;
-        g_clear_source_id = g_timeout_add_seconds(clear_seconds,
-                                                  clear_alarm_timeout, NULL);
-    }
+        /* A second tailgate while the alarm is still raised must produce a
+         * NEW rising edge: re-sending active=1 on an active property is not
+         * a transition, so action rules and the VMS would never see it. */
+        if (g_alarm_active)
+            send_event_now(false);
+        send_event_now(true);
 
-    g_free(p);
+        g_clear_source_id = g_timeout_add_seconds(
+            (guint)settings_alarm_clear_seconds(), clear_alarm_timeout, NULL);
+    } else if (g_alarm_active) {
+        send_event_now(false);
+    }
     return G_SOURCE_REMOVE;
 }
 
 void event_publisher_send_alarm(bool active)
 {
-    if (!g_initialized)
+    if (!event_publisher_ready())
         return;
 
-    /* Schedule on the GLib main loop so axevent stays single-threaded */
+    /* Schedule on the GLib main loop so axevent stays single-threaded.  The
+     * destroy notify frees the payload even if the loop has already quit and
+     * the idle never runs. */
     SendPayload *p = g_new0(SendPayload, 1);
     p->active = active;
-    g_idle_add(do_send_event, p);
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, do_send_event, p, g_free);
 }
 
 /* ------------------------------------------------------------------ */
@@ -183,5 +183,6 @@ void event_publisher_cleanup(void)
         g_pub_handler = NULL;
         g_declaration_id = 0;
     }
-    g_initialized = false;
+    g_atomic_int_set(&g_initialized, 0);
+    g_alarm_active = false;
 }

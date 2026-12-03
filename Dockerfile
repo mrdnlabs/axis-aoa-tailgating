@@ -1,8 +1,11 @@
 ARG ARCH=armv7hf
-ARG VERSION=12.9.0
+ARG VERSION=12.10.0
 ARG UBUNTU_VERSION=24.04
+# Content digest of the SDK image for this ARCH (build.sh passes the pinned
+# value).  A tag is mutable; the digest makes the toolchain reproducible.
+ARG SDK_DIGEST
 
-FROM axisecp/acap-native-sdk:${VERSION}-${ARCH}-ubuntu${UBUNTU_VERSION}
+FROM axisecp/acap-native-sdk:${VERSION}-${ARCH}-ubuntu${UBUNTU_VERSION}@${SDK_DIGEST}
 
 COPY ./app /opt/app/
 WORKDIR /opt/app

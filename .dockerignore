@@ -4,3 +4,4 @@
 .env.devices
 .git
 docs
+app/test
