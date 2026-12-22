@@ -1,12 +1,9 @@
-<!-- SUPERSEDED-BANNER -->
-> **Note:** this document predates the proxy-only / authenticated API rework. The embedded server is loopback-only — there is **no** direct `:8080` access. For the current, accurate contract see [api-reference.md](api-reference.md); for access/credentials see [camera-credentials.md](camera-credentials.md). Port/path examples below may be out of date.
-
-# Architecture: Anti-Tailgating ACAP
+# Architecture: AOA Entry Verify ACAP
 
 ## System Context
 
 ```
-+------------------+          HTTP badge read (POST /badge-read)     +-----------------------------+
++------------------+          HTTPS POST /ingest/badge-read          +-----------------------------+
 |  Badge Reader /  |  ----------------------------------------------> |                             |
 |  Door Controller |    JSON body: {"door":"...","card":"..."}        |    Axis Camera (ARTPEC-8)   |
 |  (e.g. A1210)    |                                                  |                             |
@@ -16,13 +13,13 @@
 |  Physical Door   |  --> (person crosses line)  ------------------> |  +-----------+-----------+  |
 |  Entry Point     |                                                  |              |               |
 +------------------+                                                  |  +-----------v-----------+  |
-                                                                      |  |  Anti-Tailgating ACAP |  |
+                                                                      |  |  AOA Entry Verify ACAP |  |
 +------------------+     Native Axis stateful event                   |  |  (this application)   |  |
 |  Axis Event      |  <---------------------------------------------- |  +-----------+-----------+  |
 |  System / Rules  |    TailgatingAlarm (active=bool)                 |              |               |
 +------------------+                                                  |  +-----------v-----------+  |
                                                                       |  |  Apache + Web UI      |  |
-+------------------+     HTTP (browser -> Apache or port 8080)        |  |  /local/antitailgate/ |  |
++------------------+     HTTPS (browser -> Apache)                   |  |  /local/aoa_entryverify/ |  |
 |  Admin Browser   |  <---------------------------------------------> |  +-----------------------+  |
 +------------------+                                                  +-----------------------------+
 ```
@@ -71,7 +68,7 @@ alarm_handler.c / alarm_handler.h
 └── Calls event_publisher_send_alarm(true)
 
 web_server.c / web_server.h
-├── CivetWeb embedded HTTP server on port 8080
+├── CivetWeb embedded HTTP server on 127.0.0.1:8080 (behind Apache)
 ├── Endpoint handlers:
 │   ├── /badge-read          POST -> parse optional JSON body, token_add()
 │   ├── /threshold-crossing  POST -> simulate line crossing
@@ -125,7 +122,7 @@ CivetWeb Thread Pool (N threads, default 10)
 
 ### Badge Read Path — Normal Entry (Door Controller Integration)
 ```
-Door Controller --[POST :8080/badge-read]-->  CivetWeb
+Door Controller --[POST /ingest/badge-read]-->  CivetWeb
   Body: {"door":"Front Door","card":"ABC123"}
 CivetWeb: parse body, source="Front Door", badge_id="ABC123"
 CivetWeb: acquire mutex, push token(expiry = now + TTL), append history event
@@ -138,7 +135,7 @@ callback: log "authorized entry"
 
 ### Badge Read Path — Simple (No Body)
 ```
-Badge reader --[POST :8080/badge-read]--> CivetWeb
+Badge reader --[POST /ingest/badge-read]--> CivetWeb
   No body (or query string ?badge_id=card-42)
 CivetWeb: source="http", badge_id from query string or "unknown"
 CivetWeb: acquire mutex, push token, release mutex
@@ -162,9 +159,9 @@ callback: alarm_handler_notify()
 
 ### Web UI Polling
 ```
-Browser --[GET /local/antitailgate/]--> Apache --[serve static index.html]
-Browser JS: fetch("http://<camera-ip>:8080/status") every 2s
-CivetWeb /status: return JSON {token_count, events[], alarms[]}
+Browser --[GET /local/aoa_entryverify/]--> Apache --[serve static index.html]
+Browser JS: fetch("/local/aoa_entryverify/admin/status") every 2s (Apache authenticates, then proxies)
+CivetWeb /admin/status: return JSON {token_count, events[], alarms[]}
 Browser JS: update DOM
 ```
 
@@ -174,14 +171,14 @@ Browser JS: update DOM
 
 | URL Pattern | Served By | Description |
 |---|---|---|
-| `/local/antitailgate/` | Apache (static) | index.html |
-| `/local/antitailgate/index.html` | Apache (static) | Main SPA |
-| `/local/antitailgate/app.js` | Apache (static) | JavaScript |
-| `/local/antitailgate/style.css` | Apache (static) | Stylesheet |
-| `http://<camera-ip>:8080/*` | CivetWeb (direct) | REST API (primary path) |
-| `/local/antitailgate/api/*` | CivetWeb via Apache proxy | REST API (alternate path, reliability not guaranteed) |
+| `/local/aoa_entryverify/` | Apache (static) | index.html |
+| `/local/aoa_entryverify/index.html` | Apache (static) | Main SPA |
+| `/local/aoa_entryverify/app.js` | Apache (static) | JavaScript |
+| `/local/aoa_entryverify/style.css` | Apache (static) | Stylesheet |
+| `/local/aoa_entryverify/admin/*` | CivetWeb via Apache proxy | Dashboard and settings API (administrator) |
+| `/local/aoa_entryverify/ingest/badge-read` | CivetWeb via Apache proxy | Badge reads from the VMS / access control (operator) |
 
-The web UI uses the direct port 8080 URL for all API calls. The `reverseProxy` block in `manifest.json` configures Apache automatically, but direct port 8080 access is the reliable path for external integrations.
+The `reverseProxy` block in `manifest.json` configures Apache. CivetWeb listens on `127.0.0.1:8080` only, so nothing outside the camera can reach it directly.
 
 ---
 
@@ -211,9 +208,9 @@ Token consumed
 
 The `TailgatingAlarm` event is declared on startup as a stateful (property) event. This makes it immediately visible in the camera's event system:
 
-- Camera web UI path: **System → Events → Rules → Add rule → Trigger → Application → Anti-Tailgating → TailgatingAlarm**
+- Camera web UI path: **System → Events → Rules → Add rule → Trigger → Application → AOA Entry Verify → TailgatingAlarm**
 - Event key: `active` (bool) — `true` when alarm fires
-- The event is self-resetting: a subsequent `active=false` send is not currently implemented; the event remains `true` until the application restarts
+- The event clears itself (`active=false`) after `AlarmClearSeconds`; a second alarm while it is still raised sends `false` then `true`, so rules fire again
 
 Action rules that can be driven by this event:
 - Start recording on SD card or to a network share
@@ -227,6 +224,6 @@ Action rules that can be driven by this event:
 
 All configuration is stored via AXParameter API. Parameters are defined in `manifest.json` `paramConfig` and initialized to defaults on first install.
 
-AXParameter works reliably on AXIS OS 12.8. A file-based fallback to `/usr/local/packages/antitailgate/localdata/config.json` is implemented but is not expected to be needed.
+AXParameter works reliably on AXIS OS 12.8. A file-based fallback to `/usr/local/packages/aoa_entryverify/localdata/config.json` is implemented but is not expected to be needed.
 
 Event and alarm history are in-memory only and do not persist across restarts.

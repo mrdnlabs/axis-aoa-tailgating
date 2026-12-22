@@ -21,7 +21,3 @@ bool event_subscriber_init(const char *scenario_id);
  */
 bool event_subscriber_resubscribe(const char *scenario_id);
 
-/**
- * Clean up the AXEvent subscription.
- */
-void event_subscriber_cleanup(void);

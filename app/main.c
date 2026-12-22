@@ -16,7 +16,7 @@
 #include <syslog.h>
 #include <unistd.h>
 
-#define APP_NAME      "antitailgate"
+#define APP_NAME      "aoa_entryverify"
 #define WEB_PORT      8080
 
 static GMainLoop *g_loop = NULL;
@@ -39,7 +39,7 @@ static gboolean on_expire_timer(gpointer user_data)
 static gboolean on_signal(gpointer user_data)
 {
     (void)user_data;
-    syslog(LOG_INFO, "antitailgate: signal received, shutting down");
+    syslog(LOG_INFO, "aoa_entryverify: signal received, shutting down");
     if (g_loop)
         g_main_loop_quit(g_loop);
     /* CONTINUE keeps GLib's handler installed: removing the last source
@@ -49,13 +49,13 @@ static gboolean on_signal(gpointer user_data)
 }
 
 /* SIGALRM handler: last-chance escape if the cleanup chain wedges (usually
- * on ax_event_handler_free or ax_parameter_free blocking on D-Bus).  Only
+ * on ax_parameter_free blocking on D-Bus).  Only
  * uses async-signal-safe operations: _exit and write. */
 static void on_cleanup_alarm(int sig)
 {
     (void)sig;
     static const char msg[] =
-        "antitailgate: cleanup exceeded watchdog, forcing exit\n";
+        "aoa_entryverify: cleanup exceeded watchdog, forcing exit\n";
     /* Best-effort write to stderr; ignore return. */
     ssize_t r = write(STDERR_FILENO, msg, sizeof(msg) - 1);
     (void)r;
@@ -69,7 +69,7 @@ static void on_cleanup_alarm(int sig)
 int main(void)
 {
     openlog(APP_NAME, LOG_PID | LOG_CONS, LOG_USER);
-    syslog(LOG_INFO, "antitailgate: starting v" APP_VERSION);
+    syslog(LOG_INFO, "aoa_entryverify: starting v" APP_VERSION);
 
     /* One unsignaled SIGPIPE from libcurl on a half-closed connection would
      * terminate the whole ACAP.  Ignore it here; libcurl's per-handle
@@ -79,7 +79,7 @@ int main(void)
     /* 1. Configuration + validated snapshot (snapshot reads params once and
      *    registers change callbacks; all later reads hit memory, not D-Bus). */
     if (!config_init(APP_NAME)) {
-        syslog(LOG_ERR, "antitailgate: config_init failed");
+        syslog(LOG_ERR, "aoa_entryverify: config_init failed");
         return 1;
     }
     settings_init();
@@ -98,13 +98,13 @@ int main(void)
      * failure means alarms are counted without ever reaching action rules
      * or the VMS, so say so loudly; /admin/status reports it too. */
     if (!event_publisher_init())
-        syslog(LOG_ERR, "antitailgate: TailgatingAlarm event could not be declared; "
+        syslog(LOG_ERR, "aoa_entryverify: TailgatingAlarm event could not be declared; "
                "alarms will not be published to the event system");
 
     /* 4. Web server */
     if (!web_server_init(WEB_PORT)) {
-        syslog(LOG_ERR, "antitailgate: web_server_init failed");
-        event_publisher_cleanup();
+        syslog(LOG_ERR, "aoa_entryverify: web_server_init failed");
+        event_publisher_shutdown();
         alarm_handler_cleanup();
         token_manager_cleanup();
         config_cleanup();
@@ -125,7 +125,7 @@ int main(void)
     bool aoa_ok = event_subscriber_init(s.aoa_scenario_id);
     if (!aoa_ok) {
         syslog(LOG_WARNING,
-               "antitailgate: AOA subscription failed; "
+               "aoa_entryverify: AOA subscription failed; "
                "HTTP threshold-crossing remains available");
     }
 
@@ -133,12 +133,12 @@ int main(void)
     bool io_ok = input_trigger_init(s.input_port);
     if (!io_ok) {
         syslog(LOG_WARNING,
-               "antitailgate: I/O input trigger failed for port '%s'",
+               "aoa_entryverify: I/O input trigger failed for port '%s'",
                s.input_port);
     }
 
     syslog(LOG_INFO,
-           "antitailgate: running (port=%d, TTL=%ds, scenario=%s, aoa=%s, io=%s)",
+           "aoa_entryverify: running (port=%d, TTL=%ds, scenario=%s, aoa=%s, io=%s)",
            WEB_PORT, s.token_ttl, s.aoa_scenario_id, aoa_ok ? "yes" : "no",
            io_ok ? s.input_port : "failed");
 
@@ -153,15 +153,15 @@ int main(void)
      *  - alarm_handler_drain BEFORE the modules the workers depend on
      *    (config / token_manager) are torn down; a still-running worker
      *    would otherwise UAF on config_get_string or alarm_record_update.
-     *  - AXEvent free calls (via input_trigger, event_subscriber,
-     *    event_publisher) can block on D-Bus for 10+ seconds; the SIGALRM
-     *    watchdog below caps the total teardown at 5 s so systemd does not
-     *    SIGKILL us mid-cleanup.
+     *  - AXEvent subscriptions and the declaration are NOT torn down:
+     *    unsubscribe and undeclare each block ~2 s in the event system
+     *    (measured on AXIS OS 12.11), which made every stop run into the
+     *    watchdog below.  The system drops both when the process exits.
      */
-    syslog(LOG_INFO, "antitailgate: cleaning up");
+    syslog(LOG_INFO, "aoa_entryverify: cleaning up");
 
-    /* SIGALRM watchdog: if the cleanup chain wedges (typically inside
-     * ax_event_handler_free on a stuck D-Bus), exit cleanly rather than
+    /* SIGALRM watchdog: if the cleanup chain wedges (typically on
+     * a stuck D-Bus), exit cleanly rather than
      * getting SIGKILL'd. */
     signal(SIGALRM, on_cleanup_alarm);
     alarm(5);
@@ -169,14 +169,12 @@ int main(void)
     alarm_handler_begin_shutdown();  /* abort in-flight workers promptly */
     web_server_cleanup();
     bool drained = alarm_handler_drain(2000);
-    input_trigger_cleanup();
-    event_subscriber_cleanup();
-    event_publisher_cleanup();
+    event_publisher_shutdown();
     alarm_handler_cleanup();         /* skips curl teardown if !drained */
     if (!drained) {
         /* A worker is still inside libcurl and may touch the token history
          * or settings when it returns.  Exit without freeing what it uses. */
-        syslog(LOG_WARNING, "antitailgate: exiting with alarm worker(s) in flight");
+        syslog(LOG_WARNING, "aoa_entryverify: exiting with alarm worker(s) in flight");
         closelog();
         _exit(0);
     }

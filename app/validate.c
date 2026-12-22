@@ -14,6 +14,21 @@ static bool has_control_chars(const char *v)
     return false;
 }
 
+/* Text after "host:" — a decimal port 1..65535, not empty. */
+static bool port_suffix_ok(const char *p, const char *field, char *err, size_t err_len)
+{
+    size_t n = strspn(p, "0123456789");
+    if (n == 0 || p[n] != '\0') {
+        snprintf(err, err_len, "Field '%s' has a non-numeric port", field);
+        return false;
+    }
+    if (n > 5 || atol(p) < 1 || atol(p) > 65535) {
+        snprintf(err, err_len, "Field '%s' port must be between 1 and 65535", field);
+        return false;
+    }
+    return true;
+}
+
 bool validate_host(const char *v, const char *field, char *err, size_t err_len)
 {
     if (!v || !v[0])
@@ -25,8 +40,8 @@ bool validate_host(const char *v, const char *field, char *err, size_t err_len)
     /* Bracketed IPv6: [....]:port */
     if (v[0] == '[') {
         const char *close = strchr(v, ']');
-        if (!close) {
-            snprintf(err, err_len, "Field '%s' has an unclosed IPv6 bracket", field);
+        if (!close || close == v + 1) {
+            snprintf(err, err_len, "Field '%s' has an empty or unclosed IPv6 bracket", field);
             return false;
         }
         for (const char *p = v + 1; p < close; p++)
@@ -40,24 +55,13 @@ bool validate_host(const char *v, const char *field, char *err, size_t err_len)
             snprintf(err, err_len, "Field '%s' has junk after the IPv6 address", field);
             return false;
         }
-        for (const char *p = close + 2; *p; p++)
-            if (!isdigit((unsigned char)*p)) {
-                snprintf(err, err_len, "Field '%s' has a non-numeric port", field);
-                return false;
-            }
-        return true;
+        return port_suffix_ok(close + 2, field, err, err_len);
     }
     /* hostname or IPv4, optional :port.  Letters, digits, '.', '-', '_'. */
     for (const char *p = v; *p; p++) {
         unsigned char c = (unsigned char)*p;
-        if (c == ':') {
-            for (const char *q = p + 1; *q; q++)
-                if (!isdigit((unsigned char)*q)) {
-                    snprintf(err, err_len, "Field '%s' has a non-numeric port", field);
-                    return false;
-                }
-            return true;
-        }
+        if (c == ':' && p != v)
+            return port_suffix_ok(p + 1, field, err, err_len);
         if (!(isalnum(c) || c == '.' || c == '-' || c == '_')) {
             snprintf(err, err_len,
                      "Field '%s' must be a hostname or IP (letters, digits, '.', '-', '_', optional ':port')",
@@ -72,6 +76,10 @@ bool validate_url(const char *v, const char *field, char *err, size_t err_len)
 {
     if (!v || !v[0])
         return true;
+    if (strlen(v) > VALIDATE_URL_MAX) {
+        snprintf(err, err_len, "Field '%s' exceeds %d characters", field, VALIDATE_URL_MAX);
+        return false;
+    }
     if (strncmp(v, "http://", 7) != 0 && strncmp(v, "https://", 8) != 0) {
         snprintf(err, err_len, "Field '%s' must start with http:// or https://", field);
         return false;
@@ -84,6 +92,10 @@ bool validate_url(const char *v, const char *field, char *err, size_t err_len)
     /* Reject userinfo: a '@' in the authority (before the first '/' after
      * the scheme) means embedded credentials. */
     const char *authority = strstr(v, "://") + 3;
+    if (!*authority || strchr("/?#:", *authority)) {
+        snprintf(err, err_len, "Field '%s' has no host", field);
+        return false;
+    }
     const char *slash = strchr(authority, '/');
     const char *at = strchr(authority, '@');
     if (at && (!slash || at < slash)) {
@@ -97,6 +109,10 @@ bool validate_header(const char *v, const char *field, char *err, size_t err_len
 {
     if (!v || !v[0])
         return true;
+    if (strlen(v) > VALIDATE_HEADER_MAX) {
+        snprintf(err, err_len, "Field '%s' exceeds %d characters", field, VALIDATE_HEADER_MAX);
+        return false;
+    }
     if (has_control_chars(v)) {
         snprintf(err, err_len, "Field '%s' contains a control character", field);
         return false;
@@ -161,7 +177,7 @@ bool validate_pinned_key(const char *v, const char *field, char *err, size_t err
 {
     if (!v || !v[0])
         return true;
-    if (strlen(v) > 1024) {
+    if (strlen(v) > VALIDATE_PIN_MAX) {
         snprintf(err, err_len, "Field '%s' is too long", field);
         return false;
     }
@@ -204,6 +220,42 @@ bool validate_text(const char *v, size_t max_len,
     if (has_control_chars(v)) {
         snprintf(err, err_len, "Field '%s' contains a control character", field);
         return false;
+    }
+    return true;
+}
+
+bool axis_response_error(const char *body, char *msg, size_t msg_len)
+{
+    if (msg && msg_len)
+        msg[0] = '\0';
+    if (!body)
+        return false;
+
+    const char *text = NULL;
+    size_t n = 0;
+    const char *tag = strstr(body, "<ErrorDescription>");
+    if (tag) {
+        text = tag + strlen("<ErrorDescription>");
+        n = strcspn(text, "<");
+    } else if (strstr(body, "<Error>") || strstr(body, "<GeneralError")) {
+        text = "unspecified error";
+        n = strlen(text);
+    } else {
+        const char *p = body + strspn(body, " \t\r\n");
+        if (strncmp(p, "# Error", 7) != 0 && strncmp(p, "Error", 5) != 0)
+            return false;
+        text = p;
+        n = strcspn(text, "\r\n");
+    }
+    while (n && isspace((unsigned char)*text)) { text++; n--; }
+    while (n && isspace((unsigned char)text[n - 1])) n--;
+    if (msg && msg_len) {
+        size_t o = 0;
+        for (size_t i = 0; i < n && o + 1 < msg_len; i++) {
+            unsigned char c = (unsigned char)text[i];
+            msg[o++] = (c < 0x20 || c >= 0x7f) ? ' ' : (char)c;
+        }
+        msg[o] = '\0';
     }
     return true;
 }

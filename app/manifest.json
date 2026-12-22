@@ -2,12 +2,12 @@
   "schemaVersion": "2.0.0",
   "acapPackageConf": {
     "setup": {
-      "appName": "antitailgate",
-      "friendlyName": "Anti-Tailgating",
+      "appName": "aoa_entryverify",
+      "friendlyName": "AOA Entry Verify",
       "vendor": "MRDN Labs",
       "vendorId": "0000000000",
       "runMode": "respawn",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "compatibleOsVersions": [ { "max": "13" } ],
       "user": {
         "username": "sdk",

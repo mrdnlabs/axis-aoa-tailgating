@@ -12,14 +12,13 @@
 #include <string.h>
 #include <syslog.h>
 
-/* AXParameter names (short form; the group is root.Antitailgate). */
+/* AXParameter names (short form; the group is root.Aoa_entryverify). */
 #define P_TTL        "TokenExpirationSeconds"
 #define P_AOA        "AoaScenarioId"
 #define P_INPUT      "InputTriggerPort"
 #define P_CLEAR      "AlarmClearSeconds"
 #define P_TYPE       "AlarmActionType"
 #define P_TLS        "AlarmActionTlsMode"
-#define P_INSECURE   "AlarmActionInsecure"   /* legacy; read once for migration */
 #define P_HOST       "AlarmActionHost"
 #define P_PORT       "AlarmActionPort"
 #define P_DURATION   "AlarmActionDuration"
@@ -147,7 +146,9 @@ static void load_from_store(Settings *s)
     if (s->alarm_clear_seconds < 1 || s->alarm_clear_seconds > 60)
         s->alarm_clear_seconds = 2;
 
-    char tmp[1024];
+    /* Larger than any field, so an over-long stored value reaches its
+     * validator intact and is rejected rather than silently cut to fit. */
+    char tmp[2048];
     char err[128];
 
     load_str(P_AOA, "1", tmp, sizeof tmp);
@@ -159,20 +160,13 @@ static void load_from_store(Settings *s)
     if (input_port_ok(tmp))
         g_strlcpy(s->input_port, tmp, sizeof s->input_port);
     else
-        syslog(LOG_WARNING, "antitailgate: ignoring invalid %s '%s'", P_INPUT, tmp);
+        syslog(LOG_WARNING, "aoa_entryverify: ignoring invalid %s '%s'", P_INPUT, tmp);
 
     load_str(P_TYPE, "none", tmp, sizeof tmp);
     alarm_type_from_str(tmp, &s->alarm_type);
 
-    /* TLS mode, with migration from the legacy AlarmActionInsecure bool. */
-    load_str(P_TLS, "", tmp, sizeof tmp);
-    if (tmp[0]) {
-        alarm_tls_from_str(tmp, &s->alarm_tls);
-    } else {
-        char *legacy = config_get_string(P_INSECURE, "false");
-        s->alarm_tls = (legacy && !strcmp(legacy, "true")) ? TLS_HTTP : TLS_VERIFY;
-        g_free(legacy);
-    }
+    load_str(P_TLS, "verify", tmp, sizeof tmp);
+    alarm_tls_from_str(tmp, &s->alarm_tls);
 
     load_str(P_HOST, "", tmp, sizeof tmp);
     if (validate_host(tmp, P_HOST, err, sizeof err))
@@ -265,13 +259,15 @@ static void on_param_changed(const gchar *name, const gchar *value, gpointer dat
     g_mutex_lock(&g_settings_lock);
     if (!strcmp(n, P_TTL)) {
         long t = g_ascii_strtoll(v, NULL, 10);
-        if (t >= 1 && t <= 3600 && t != g_settings.token_ttl) {
+        if (v[0] && validate_numeric_str(v, 1, 3600, n, err, sizeof err) &&
+            t != g_settings.token_ttl) {
             g_settings.token_ttl = (int)t;
             new_ttl = (int)t;
         }
     } else if (!strcmp(n, P_CLEAR)) {
         long t = g_ascii_strtoll(v, NULL, 10);
-        if (t >= 1 && t <= 60) g_settings.alarm_clear_seconds = (int)t;
+        if (v[0] && validate_numeric_str(v, 1, 60, n, err, sizeof err))
+            g_settings.alarm_clear_seconds = (int)t;
     } else if (!strcmp(n, P_AOA)) {
         if (validate_scenario_id(v, n, err, sizeof err) &&
             strcmp(v, g_settings.aoa_scenario_id) != 0) {
@@ -282,7 +278,7 @@ static void on_param_changed(const gchar *name, const gchar *value, gpointer dat
     } else if (!strcmp(n, P_INPUT)) {
         const char *pv = v[0] ? v : "none";
         if (!input_port_ok(pv)) {
-            syslog(LOG_WARNING, "antitailgate: ignoring invalid %s '%s'", P_INPUT, pv);
+            syslog(LOG_WARNING, "aoa_entryverify: ignoring invalid %s '%s'", P_INPUT, pv);
         } else if (strcmp(pv, g_settings.input_port) != 0) {
             g_strlcpy(g_settings.input_port, pv, sizeof g_settings.input_port);
             g_strlcpy(new_port, g_settings.input_port, sizeof new_port);
@@ -341,7 +337,7 @@ static void register_callbacks(void)
     for (const char **p = names; *p; p++) {
         GError *err = NULL;
         if (!ax_parameter_register_callback(g_ax, *p, on_param_changed, NULL, &err)) {
-            syslog(LOG_WARNING, "antitailgate: register_callback(%s) failed: %s",
+            syslog(LOG_WARNING, "aoa_entryverify: register_callback(%s) failed: %s",
                    *p, err ? err->message : "unknown");
             if (err) g_error_free(err);
         }
@@ -362,7 +358,7 @@ void settings_init(void)
     g_mutex_unlock(&g_settings_lock);
     register_callbacks();
     syslog(LOG_INFO,
-           "antitailgate: settings loaded (TTL=%d, scenario=%s, input=%s, "
+           "aoa_entryverify: settings loaded (TTL=%d, scenario=%s, input=%s, "
            "alarm=%s, tls=%s)",
            s.token_ttl, s.aoa_scenario_id, s.input_port,
            alarm_type_to_str(s.alarm_type), alarm_tls_to_str(s.alarm_tls));
@@ -436,6 +432,7 @@ static void effective_origin(const Settings *s, char *out, size_t len)
         case ALARM_A9210_OUTPUT:
             snprintf(out, len, "%s://%s",
                      s->alarm_tls == TLS_HTTP ? "http" : "https", s->alarm_host);
+            for (char *c = out; *c; c++) *c = g_ascii_tolower(*c);
             break;
         case ALARM_CUSTOM_HTTP: {
             const char *se = strstr(s->alarm_url, "://");
@@ -461,8 +458,11 @@ static int apply_str(const JsonObject *req, const char *key,
     const char *v = NULL;
     int r = json_get_scalar_str(req, key, &v, err, err_len);
     if (r <= 0) return r;
-    if (vfn && !vfn(v, key, err, err_len)) return -1;
-    g_strlcpy(dst, v, dst_len);
+    if (!vfn(v, key, err, err_len)) return -1;
+    if (g_strlcpy(dst, v, dst_len) >= dst_len) {   /* never store a cut value */
+        snprintf(err, err_len, "Field '%s' is too long", key);
+        return -1;
+    }
     return 1;
 }
 
@@ -479,7 +479,10 @@ static int apply_secret(const JsonObject *req, const char *key, const char *clea
     if (rr < 0) return -1;
     if (rr == 1 && v[0]) {
         if (!vfn(v, key, err, err_len)) return -1;
-        g_strlcpy(dst, v, dst_len);
+        if (g_strlcpy(dst, v, dst_len) >= dst_len) {
+            snprintf(err, err_len, "Field '%s' is too long", key);
+            return -1;
+        }
         *supplied = true;
     }
     bool want_clear = false;
@@ -496,13 +499,20 @@ static int apply_secret(const JsonObject *req, const char *key, const char *clea
     return 0;
 }
 
+/* Also used for the user name: same buffer size, same character rules. */
 static bool validate_pass(const char *v, const char *f, char *e, size_t el)
 {
     return validate_text(v, 127, f, e, el);
 }
 
-/* Cross-field rules on the would-be configuration. */
-static bool check_consistency(const Settings *cur, const Settings *nw,
+static bool validate_payload(const char *v, const char *f, char *e, size_t el)
+{
+    return validate_text(v, 1023, f, e, el);
+}
+
+/* Cross-field rules on the would-be configuration.  May drop a stored header
+ * from nw (see the secret-binding note below). */
+static bool check_consistency(const Settings *cur, Settings *nw,
                               bool pass_supplied, bool pass_cleared,
                               bool hdr_supplied, bool hdr_cleared,
                               char *err, size_t err_len)
@@ -536,7 +546,11 @@ static bool check_consistency(const Settings *cur, const Settings *nw,
     effective_origin(nw, o_nw, sizeof o_nw);
     bool rebound = strcmp(o_cur, o_nw) != 0 ||
                    tls_rank(nw->alarm_tls) < tls_rank(cur->alarm_tls) ||
-                   (nw->alarm_tls == TLS_PIN && strcmp(cur->alarm_pin, nw->alarm_pin) != 0);
+                   /* Entering pin mode counts too: otherwise a pin staged
+                    * while another mode was active is never checked. */
+                   (nw->alarm_tls == TLS_PIN &&
+                    (cur->alarm_tls != TLS_PIN ||
+                     strcmp(cur->alarm_pin, nw->alarm_pin) != 0));
     if (!rebound)
         return true;
     if (cur->alarm_pass[0] && !pass_supplied && !pass_cleared) {
@@ -545,8 +559,14 @@ static bool check_consistency(const Settings *cur, const Settings *nw,
                  P_PASS, K_CLEAR_PASS);
         return false;
     }
-    if (nw->alarm_type == ALARM_CUSTOM_HTTP && cur->alarm_header[0] &&
-        !hdr_supplied && !hdr_cleared) {
+    if (cur->alarm_header[0] && !hdr_supplied && !hdr_cleared) {
+        if (nw->alarm_type != ALARM_CUSTOM_HTTP) {
+            /* Device actions never send the header.  Drop it: kept, it would
+             * become bound to this new host and a later switch back to
+             * custom_http on that host would send it there. */
+            explicit_bzero(nw->alarm_header, sizeof nw->alarm_header);
+            return true;
+        }
         snprintf(err, err_len, "Changing the alarm destination or its TLS "
                  "settings requires re-entering %s (or setting %s)",
                  P_HEADER, K_CLEAR_HEADER);
@@ -654,9 +674,8 @@ static bool settings_apply_locked(const JsonObject *req, GString *updated,
         }
     }
 
-    r = apply_str(req, P_USER, NULL, nw->alarm_user, sizeof nw->alarm_user, err, err_len);
+    r = apply_str(req, P_USER, validate_pass, nw->alarm_user, sizeof nw->alarm_user, err, err_len);
     if (r < 0) return false;
-    if (r == 1 && !validate_text(nw->alarm_user, 127, P_USER, err, err_len)) return false;
 
     r = apply_str(req, P_URL, validate_url, nw->alarm_url, sizeof nw->alarm_url, err, err_len);
     if (r < 0) return false;
@@ -674,9 +693,8 @@ static bool settings_apply_locked(const JsonObject *req, GString *updated,
         }
     }
 
-    r = apply_str(req, P_PAYLOAD, NULL, nw->alarm_payload, sizeof nw->alarm_payload, err, err_len);
+    r = apply_str(req, P_PAYLOAD, validate_payload, nw->alarm_payload, sizeof nw->alarm_payload, err, err_len);
     if (r < 0) return false;
-    if (r == 1 && !validate_text(nw->alarm_payload, 1023, P_PAYLOAD, err, err_len)) return false;
 
     /* Keep-if-blank secrets and the pin: a plain Save from a form whose
      * secret inputs are blank must never erase them. */
@@ -711,6 +729,20 @@ static bool settings_apply_locked(const JsonObject *req, GString *updated,
             else { nw->field = cur->field; failed = pname; } \
         } } while (0)
 
+    /* Secrets first.  If one cannot be written, stop there: saving the new
+     * destination anyway would pair it with the old credential. */
+    P_STR(alarm_pass, P_PASS);
+    P_STR(alarm_header, P_HEADER);
+    P_STR(alarm_pin, P_PIN);
+    if (failed) {
+        Settings keep = *cur;
+        g_strlcpy(keep.alarm_pass, nw->alarm_pass, sizeof keep.alarm_pass);
+        g_strlcpy(keep.alarm_header, nw->alarm_header, sizeof keep.alarm_header);
+        g_strlcpy(keep.alarm_pin, nw->alarm_pin, sizeof keep.alarm_pin);
+        *nw = keep;             /* the remaining writes become no-ops */
+        settings_wipe(&keep);
+    }
+
     char ttl_s[16], clr_s[16];
     snprintf(ttl_s, sizeof ttl_s, "%d", nw->token_ttl);
     snprintf(clr_s, sizeof clr_s, "%d", nw->alarm_clear_seconds);
@@ -727,9 +759,6 @@ static bool settings_apply_locked(const JsonObject *req, GString *updated,
     P_STR(alarm_url, P_URL);
     P_STR(alarm_method, P_METHOD);
     P_STR(alarm_payload, P_PAYLOAD);
-    P_STR(alarm_pin, P_PIN);
-    P_STR(alarm_header, P_HEADER);
-    P_STR(alarm_pass, P_PASS);
 #undef P_INT
 #undef P_STR
 #undef ADD_UPDATED
@@ -748,8 +777,8 @@ static bool settings_apply_locked(const JsonObject *req, GString *updated,
         marshal_resub_input(nw->input_port);
 
     if (failed) {
-        snprintf(err, err_len, "Failed to persist %s (other changes saved)", failed);
-        syslog(LOG_ERR, "antitailgate: %s", err);
+        snprintf(err, err_len, "Failed to persist %s; not all changes were saved", failed);
+        syslog(LOG_ERR, "aoa_entryverify: %s", err);
         return false;
     }
     return true;
@@ -769,28 +798,25 @@ int settings_apply(const JsonObject *req, GString *updated,
     return (strncmp(err, "Failed to persist", 17) == 0) ? 500 : 400;
 }
 
-void settings_reset_defaults(void)
+bool settings_reset_defaults(void)
 {
     Settings d;
     fill_defaults(&d);
 
+    static const struct { const char *name, *value; } defs[] = {
+        { P_PASS, "" },       { P_HEADER, "" },      { P_PIN, "" },
+        { P_TYPE, "none" },   { P_TLS, "verify" },   { P_HOST, "" },
+        { P_PORT, "1" },      { P_DURATION, "5" },   { P_USER, "" },
+        { P_URL, "" },        { P_METHOD, "GET" },   { P_PAYLOAD, "" },
+        { P_TTL, "7" },       { P_AOA, "1" },        { P_INPUT, "none" },
+        { P_CLEAR, "2" },
+    };
+    bool ok = true;
+
     g_mutex_lock(&g_apply_lock);
-    config_set(P_TTL, "7");
-    config_set(P_AOA, "1");
-    config_set(P_INPUT, "none");
-    config_set(P_CLEAR, "2");
-    config_set(P_TYPE, "none");
-    config_set(P_TLS, "verify");
-    config_set(P_HOST, "");
-    config_set(P_PORT, "1");
-    config_set(P_DURATION, "5");
-    config_set(P_USER, "");
-    config_set(P_PASS, "");
-    config_set(P_PIN, "");
-    config_set(P_URL, "");
-    config_set(P_METHOD, "GET");
-    config_set(P_PAYLOAD, "");
-    config_set(P_HEADER, "");
+    for (size_t i = 0; i < G_N_ELEMENTS(defs); i++)
+        if (!config_set(defs[i].name, defs[i].value))   /* logs the failure */
+            ok = false;
 
     g_mutex_lock(&g_settings_lock);
     settings_wipe(&g_settings);
@@ -801,6 +827,7 @@ void settings_reset_defaults(void)
     token_set_expiration(d.token_ttl);
     marshal_resub_aoa("1");
     marshal_resub_input("none");
+    return ok;
 }
 
 bool settings_build_alarm_urls(const Settings *s,

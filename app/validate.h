@@ -3,6 +3,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+/* Longest accepted values: one less than the Settings buffers that hold them,
+ * so a value is either stored whole or rejected, never cut. */
+#define VALIDATE_URL_MAX     1023
+#define VALIDATE_HEADER_MAX  255
+#define VALIDATE_PIN_MAX     1023
+
 /*
  * Field validators shared by the HTTP config handler and the alarm
  * dispatcher.  Every validator that can fail writes a human-readable
@@ -40,3 +46,9 @@ bool validate_pinned_key(const char *v, const char *field, char *err, size_t err
  * body).  Empty = valid. */
 bool validate_text(const char *v, size_t max_len,
                    const char *field, char *err, size_t err_len);
+
+/* True if the body of a successful (2xx) VAPIX reply actually reports an
+ * error.  virtualinput/activate.cgi and some port.cgi versions answer HTTP
+ * 200 with an error document, so the status code alone is not proof that the
+ * device acted.  msg receives a printable-ASCII reason. */
+bool axis_response_error(const char *body, char *msg, size_t msg_len);

@@ -43,12 +43,12 @@ curl -k --anyauth -u "$CAMERA_USER:$CAMERA_PASS" \
 curl -k --anyauth -u "$CAMERA_USER:$CAMERA_PASS" -X POST \
   "https://$CAMERA_IP/axis-cgi/applications/config.cgi?action=set&name=AllowUnsigned&value=true"
 curl -k --anyauth -u "$CAMERA_USER:$CAMERA_PASS" \
-  -F "packfil=@app/Anti-Tailgating_1_0_0_aarch64.eap" \
+  -F "packfil=@app/AOA_Entry_Verify_1_2_0_aarch64.eap" \
   "https://$CAMERA_IP/axis-cgi/applications/upload.cgi"
 
 # start / restart
 curl -k --anyauth -u "$CAMERA_USER:$CAMERA_PASS" \
-  "https://$CAMERA_IP/axis-cgi/applications/control.cgi?action=restart&package=antitailgate"
+  "https://$CAMERA_IP/axis-cgi/applications/control.cgi?action=restart&package=aoa_entryverify"
 ```
 
 ## Door controller integration
@@ -58,7 +58,7 @@ access-control rules (or an HTTP notification action) to `POST` an
 access-granted event to the camera's operator endpoint:
 
 ```
-POST https://<camera-ip>/local/antitailgate/ingest/badge-read
+POST https://<camera-ip>/local/aoa_entryverify/ingest/badge-read
 Content-Type: application/json
 {"door":"<door name>","card":"<card id>"}
 ```

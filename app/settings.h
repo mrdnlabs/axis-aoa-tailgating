@@ -78,8 +78,9 @@ void settings_to_json(GString *out);
 int settings_apply(const JsonObject *req, GString *updated,
                    char *err, size_t err_len);
 
-/* Reset everything to defaults (used by /admin/reset-defaults). */
-void settings_reset_defaults(void);
+/* Reset everything to defaults (used by /admin/reset-defaults).  Returns
+ * false if a value could not be persisted; it would come back on restart. */
+bool settings_reset_defaults(void);
 
 /* Build the outbound alarm URL from the snapshot for the current type.
  * Returns false if the type is misconfigured (reason in err). */

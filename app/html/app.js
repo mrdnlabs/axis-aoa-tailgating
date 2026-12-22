@@ -1,7 +1,7 @@
 'use strict';
 
-const API_BASE    = `/local/antitailgate/admin`;
-const INGEST_BASE = `/local/antitailgate/ingest`;
+const API_BASE    = `/local/aoa_entryverify/admin`;
+const INGEST_BASE = `/local/aoa_entryverify/ingest`;
 const POLL_MS     = 2000;
 
 const ALARM_HOLD_MS = 10000;        /* keep "ALARM" visible this long */
@@ -10,6 +10,7 @@ let alarmPassConfigured   = false;
 let alarmHeaderConfigured = false;
 let alarmPinConfigured    = false;
 let clearAlarmPassword    = false;
+let clearAlarmHeader      = false;
 let clearAlarmPin         = false;
 let lastAlarmTotal        = null;   /* null until first poll (no false alarm on load) */
 let alarmShownUntil       = 0;
@@ -23,7 +24,7 @@ let configDirty           = false;  /* unsaved edits in the settings form */
 async function apiFetch(path, opts = {}) {
   const headers = {
     'Content-Type': 'application/json',
-    'X-Requested-With': 'antitailgate',
+    'X-Requested-With': 'aoa_entryverify',
     ...(opts.headers || {}),
   };
   const resp = await fetch(API_BASE + path, { credentials: 'same-origin', ...opts, headers });
@@ -361,12 +362,22 @@ async function testAlarmAction() {
 /* Settings: load / save                                               */
 /* ------------------------------------------------------------------ */
 
-async function loadConfig() {
+/* One load at a time: two overlapping loads would each append to the same
+ * dropdowns.  Every plain field is filled before the (slow) scenario and port
+ * lookups, so nothing the operator types meanwhile is overwritten. */
+let configLoading = null;
+function loadConfig() {
+  if (!configLoading) {
+    configLoaded = false;                   /* Save is refused until done */
+    configLoading = doLoadConfig().finally(() => { configLoading = null; });
+  }
+  return configLoading;
+}
+
+async function doLoadConfig() {
   try {
     const d = await apiFetch('/config');
     document.getElementById('cfg-ttl').value = d.TokenExpirationSeconds ?? 7;
-    await loadAoaScenarios(String(d.AoaScenarioId ?? '1'));
-    await loadIoPorts(String(d.InputTriggerPort ?? 'none'));
     document.getElementById('ttl-label').textContent = d.TokenExpirationSeconds ?? 7;
     document.getElementById('cfg-alarm-clear-seconds').value = d.AlarmClearSeconds ?? 2;
 
@@ -389,11 +400,16 @@ async function loadConfig() {
     alarmHeaderConfigured = Boolean(d.AlarmActionHeaderConfigured);
     alarmPinConfigured    = Boolean(d.AlarmActionPinConfigured);
     clearAlarmPassword = false;
+    clearAlarmHeader = false;
     clearAlarmPin = false;
     updateSecretStatus();
     onActionTypeChange();
-    configLoaded = true;
     configDirty = false;
+    await Promise.all([
+      loadAoaScenarios(String(d.AoaScenarioId ?? '1')),
+      loadIoPorts(String(d.InputTriggerPort ?? 'none')),
+    ]);
+    configLoaded = true;
   } catch { showToast('Failed to load config', 'error'); }
 }
 
@@ -417,6 +433,15 @@ function clearSavedAlarmPin() {
   showToast('Saved pinned key will be cleared on save', 'info');
 }
 
+function clearSavedAlarmHeader() {
+  clearAlarmHeader = true;
+  alarmHeaderConfigured = false;
+  configDirty = true;
+  document.getElementById('cfg-alarm-header').value = '';
+  updateSecretStatus();
+  showToast('Saved header will be cleared on save', 'info');
+}
+
 function clearSavedAlarmPassword() {
   clearAlarmPassword = true;
   alarmPassConfigured = false;
@@ -429,6 +454,13 @@ function clearSavedAlarmPassword() {
 
 /* Build the POST body, including secrets ONLY when the operator typed one. */
 async function saveConfig(silent) {
+  /* A form that never loaded holds placeholders; saving it would replace the
+   * camera's real settings with them. */
+  if (!configLoaded) {
+    const e = new Error('Settings have not loaded yet. Reopen the Settings tab and try again.');
+    if (!silent) showToast(e.message, 'error');
+    throw e;
+  }
   const type = document.getElementById('cfg-alarm-type').value;
   const isHttp = (type === 'custom_http');
   const pass = isHttp
@@ -460,19 +492,22 @@ async function saveConfig(silent) {
   if (pass) body.AlarmActionPass = pass;
   else if (clearAlarmPassword) body.AlarmActionClearPass = true;
   if (header) body.AlarmActionHeader = header;
+  else if (clearAlarmHeader) body.AlarmActionClearHeader = true;
   if (pin) body.AlarmActionPin = pin;
   else if (clearAlarmPin) body.AlarmActionClearPin = true;
 
   try {
-    await apiFetch('/config', { method: 'POST', body: JSON.stringify(body) });
+    const saved = await apiFetch('/config', { method: 'POST', body: JSON.stringify(body) });
     if (!silent) showToast('Settings saved', 'success');
     document.getElementById('ttl-label').textContent = body.TokenExpirationSeconds;
     if (pass) alarmPassConfigured = true;
     else if (clearAlarmPassword) alarmPassConfigured = false;
     if (header) alarmHeaderConfigured = true;
+    else if ((saved.updated ?? []).includes('AlarmActionHeader')) alarmHeaderConfigured = false;
     if (pin) alarmPinConfigured = true;
     else if (clearAlarmPin) alarmPinConfigured = false;
     clearAlarmPassword = false;
+    clearAlarmHeader = false;
     clearAlarmPin = false;
     configDirty = false;
     document.getElementById('cfg-alarm-pass').value = '';
@@ -527,7 +562,8 @@ const ACTIONS = {
   'test-alarm': testAlarmAction,
   'clear-pass': clearSavedAlarmPassword,
   'clear-pin': clearSavedAlarmPin,
-  'save-config': () => saveConfig(false),
+  'clear-header': clearSavedAlarmHeader,
+  'save-config': () => saveConfig(false).catch(() => {}),   /* already shown */
   'reset-defaults': resetDefaults,
   'copy-url': copyBadgeUrl,
   'alarm-type-change': onActionTypeChange,

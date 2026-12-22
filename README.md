@@ -1,4 +1,4 @@
-# Anti-Tailgating ACAP
+# AOA Entry Verify ACAP
 
 A self-contained ACAP (Axis Camera Application Platform) running directly on an Axis camera to detect tailgating at controlled entry points.
 
@@ -8,7 +8,7 @@ A self-contained ACAP (Axis Camera Application Platform) running directly on an 
 - Accepts HTTP POST badge-read events from external systems (badge readers, door controllers, ACS) via an Axis-authenticated operator route
 - Maintains a FIFO queue of access tokens with configurable TTL (default 7 seconds)
 - Detects tailgating: line crossing with no valid token fires an alarm
-- Publishes a native Axis stateful event (`tnsaxis:CameraApplicationPlatform/antitailgate/TailgatingAlarm`) that appears in the camera's event system and can drive action rules (recordings, relay outputs, PTZ, notifications)
+- Publishes a native Axis stateful event (`tnsaxis:CameraApplicationPlatform/aoa_entryverify/TailgatingAlarm`) that appears in the camera's event system and can drive action rules (recordings, relay outputs, PTZ, notifications)
 - Hosts a web dashboard and settings UI directly on the camera
 
 ## Requirements
@@ -26,8 +26,8 @@ which only AXIS OS 12.10+ understands. Older firmware needs a 1.0.x build.
 ### 1. Build
 
 ```bash
-./build.sh aarch64      # -> app/Anti-Tailgating_1_1_0_aarch64.eap
-./build.sh armv7hf      # -> app/Anti-Tailgating_1_1_0_armv7hf.eap
+./build.sh aarch64      # -> app/AOA_Entry_Verify_1_2_0_aarch64.eap
+./build.sh armv7hf      # -> app/AOA_Entry_Verify_1_2_0_armv7hf.eap
 ```
 
 The build pins the SDK image (12.10.0) by digest and verifies the vendored
@@ -53,14 +53,14 @@ signed package via VAPIX:
 
 ```bash
 curl -k --anyauth -u "$CAMERA_USER:$CAMERA_PASS" \
-  -F "packfil=@Anti-Tailgating_1_1_0_aarch64_signed.eap" \
+  -F "packfil=@AOA_Entry_Verify_1_2_0_aarch64_signed.eap" \
   "https://$CAMERA_IP/axis-cgi/applications/upload.cgi"
 ```
 
 ### 4. Open Web UI
 
 ```
-https://<CAMERA_IP>/local/antitailgate/
+https://<CAMERA_IP>/local/aoa_entryverify/
 ```
 
 ## API
@@ -71,14 +71,14 @@ Key endpoints:
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/local/antitailgate/ingest/badge-read` | POST | Operator-authenticated badge-read ingestion endpoint |
-| `/local/antitailgate/admin/status` | GET | Admin-only status, event history, and alarm history |
-| `/local/antitailgate/admin/config` | GET/POST | Admin-only config read/write |
-| `/local/antitailgate/admin/threshold-crossing` | POST | Admin-only test/fallback crossing trigger |
-| `/local/antitailgate/admin/test` | GET | Admin-only liveness check (version) |
-| `/local/antitailgate/admin/test-alarm-action` | POST | Admin-only: run the configured action once |
-| `/local/antitailgate/admin/clear-history` | POST | Admin-only history reset |
-| `/local/antitailgate/admin/reset-defaults` | POST | Admin-only config reset |
+| `/local/aoa_entryverify/ingest/badge-read` | POST | Operator-authenticated badge-read ingestion endpoint |
+| `/local/aoa_entryverify/admin/status` | GET | Admin-only status, event history, and alarm history |
+| `/local/aoa_entryverify/admin/config` | GET/POST | Admin-only config read/write |
+| `/local/aoa_entryverify/admin/threshold-crossing` | POST | Admin-only test/fallback crossing trigger |
+| `/local/aoa_entryverify/admin/test` | GET | Admin-only liveness check (version) |
+| `/local/aoa_entryverify/admin/test-alarm-action` | POST | Admin-only: run the configured action once |
+| `/local/aoa_entryverify/admin/clear-history` | POST | Admin-only history reset |
+| `/local/aoa_entryverify/admin/reset-defaults` | POST | Admin-only config reset |
 
 ## Configuration Parameters
 
@@ -115,9 +115,9 @@ Stored via the AXParameter API; persist across restarts and firmware upgrades.
 ### Transport and access control
 
 - The API is reached only through Axis's reverse proxy (device authentication + TLS). The internal CivetWeb listener binds `127.0.0.1:8080`; there is no direct network access, and handlers are registered only at the proxy-prefixed paths.
-- Two proxy roles: `/local/antitailgate/admin/*` (admin) and `/local/antitailgate/ingest/*` (operator).
+- Two proxy roles: `/local/aoa_entryverify/admin/*` (admin) and `/local/aoa_entryverify/ingest/*` (operator).
 - **Path canonicalization:** requests whose decoded path differs from their cleaned path (dot-segments, backslashes, or encoded forms of either) are rejected with `400`, so an operator cannot reach an admin handler via separator tricks.
-- **CSRF / method contract:** mutating endpoints require `POST`; admin mutations additionally require `Content-Type: application/json` and `X-Requested-With: antitailgate`. **Every** mutating endpoint — the operator `badge-read` included — rejects cross-site browser requests (`Sec-Fetch-Site`, or `Origin` on older browsers), so a web page can't make a logged-in browser mint tokens that would let a tailgater through. Door controllers and VMS integrations are unaffected.
+- **CSRF / method contract:** mutating endpoints require `POST`; admin mutations additionally require `Content-Type: application/json` and `X-Requested-With: aoa_entryverify`. **Every** mutating endpoint — the operator `badge-read` included — rejects cross-site browser requests (`Sec-Fetch-Site`, or `Origin` on older browsers), so a web page can't make a logged-in browser mint tokens that would let a tailgater through. Door controllers and VMS integrations are unaffected.
 - **Input validation:** every field is validated (host/URL/header/scenario/port/pin shape, control-char rejection, UTF-8, integer ranges) *before* anything is persisted — a config POST is all-or-nothing. Badge `card`/`door` values are length- and charset-checked (no log forging) and can't impersonate the camera's own trigger sources.
 
 ### Outbound alarm actions
@@ -131,20 +131,30 @@ Stored via the AXParameter API; persist across restarts and firmware upgrades.
 
 - `AlarmActionPass` and `AlarmActionHeader` use the AXParameter `password` type: masked in `param.cgi?action=list` (returns `******`), in the AXIS OS 12.7+ audit log, and in the settings UI. The ACAP reads them via `ax_parameter_get` for the outbound request.
 - `/admin/config` (GET) never echoes a secret's value — only `…Configured` booleans. Password, header and pin are **keep-if-blank** on save; clear with `AlarmActionClearPass` / `AlarmActionClearHeader` / `AlarmActionClearPin`.
-- **Secrets are bound to their destination.** Re-pointing the action (new host or URL origin), weakening its TLS mode, or swapping the pinned key requires re-entering the password/header. An admin who cannot read the stored password therefore cannot redirect it to a server they control.
+- **Secrets are bound to their destination.** Re-pointing the action (new host or URL origin), weakening its TLS mode, or swapping the pinned key requires re-entering the password/header. (Switching to a device action drops a stored header, which device actions never use.) This covers the settings page and `/admin/config`. It does **not** cover a direct `param.cgi` write: an administrator can change `AlarmActionHost` there without re-entering the password, so treat camera administrators as trusted with these credentials.
 - Request bodies and stack copies holding secrets are zeroed after use.
 
 ### Residual risk
 
 - AXParameter stores `password`-typed values unencrypted on the device's flash. A root compromise or physical flash extraction still exposes them; there is no Axis keystore for ACAPs.
 - The loopback listener (`127.0.0.1:8080`) trusts that only the device's Apache reaches it. Another process **on the camera** (e.g. a malicious ACAP) could call the API directly without device authentication. Only install ACAPs you trust.
-- Upgrading from an older build that stored a secret as a plain `String` masks it from `param.cgi` going forward, but the on-flash residue remains until the next write. **Rotate any credential previously exposed via `param.cgi`.**
+- **Rotate any credential that was stored by an older "Anti-Tailgating" build**, some of which kept it as a plain `String` readable through `param.cgi`.
 
 ### Operational notes
 
+- `virtual_input` and `a9210_output` check the device's reply, not just the HTTP status: Axis devices report some refusals (such as an invalid port) as `200` with an error body, which is recorded as a failed request.
+- A `custom_http` POST/PUT whose payload starts with `{` or `[` is sent as `application/json`, unless the custom header sets `Content-Type`.
 - `/admin/status` → `health` reports whether the AOA subscription is live (the app retries every 30 s if not) and whether the alarm event is declared; the dashboard shows a warning banner when either is down.
 - A second tailgate while the alarm is still raised produces a fresh `false→true` edge on the TailgatingAlarm event, so action rules fire for each tailgater.
 - The digital-input trigger debounces edges closer than 500 ms (relay chatter = one token).
+
+### Replacing the "Anti-Tailgating" app
+
+AOA Entry Verify has its own application name (`aoa_entryverify`), so it installs **next to** the older `antitailgate` app instead of upgrading it. Both use the same internal port, so only one can run:
+
+1. Note the old app's settings, then stop and remove it.
+2. Install AOA Entry Verify and enter the settings again (they are not carried over).
+3. Point badge-read senders at `/local/aoa_entryverify/ingest/badge-read`, and re-create action rules on the new app's TailgatingAlarm event.
 
 ## Project Structure
 

@@ -124,6 +124,14 @@ static void test_validate_host(void)
     OK(!validate_host("h ost", "h", e, sizeof e), "space rejected");
     OK(!validate_host("host:abc", "h", e, sizeof e), "non-numeric port rejected");
     OK(!validate_host("user@host", "h", e, sizeof e), "userinfo rejected");
+    OK(!validate_host("host:", "h", e, sizeof e), "empty port rejected");
+    OK(!validate_host("host:0", "h", e, sizeof e), "port 0 rejected");
+    OK(!validate_host("host:65536", "h", e, sizeof e), "port > 65535 rejected");
+    OK(!validate_host("host:99999999999999999999", "h", e, sizeof e), "huge port rejected");
+    OK(validate_host("host:65535", "h", e, sizeof e), "port 65535 ok");
+    OK(!validate_host("[::1]:", "h", e, sizeof e), "ipv6 empty port rejected");
+    OK(!validate_host("[]", "h", e, sizeof e), "empty ipv6 rejected");
+    OK(!validate_host(":80", "h", e, sizeof e), "missing host rejected");
 }
 
 static void test_validate_url(void)
@@ -146,6 +154,41 @@ static void test_validate_header(void)
     OK(!validate_header("no-colon", "h", e, sizeof e), "missing colon rejected");
     OK(!validate_header("X-Foo: a\r\nX-Bar: b", "h", e, sizeof e), "CRLF rejected");
     OK(!validate_header("Bad Name: v", "h", e, sizeof e), "space in name rejected");
+}
+
+/* A value is accepted only if it fits its Settings buffer whole. */
+static void test_length_limits(void)
+{
+    char e[256], v[2100];
+    #define FILL(prefix, total) do { memset(v, 'a', sizeof v); \
+        memcpy(v, prefix, strlen(prefix)); v[total] = '\0'; } while (0)
+    FILL("https://", 1023); OK(validate_url(v, "u", e, sizeof e), "url 1023 ok");
+    FILL("https://", 1024); OK(!validate_url(v, "u", e, sizeof e), "url 1024 rejected");
+    FILL("X-A: ", 255);     OK(validate_header(v, "h", e, sizeof e), "header 255 ok");
+    FILL("X-A: ", 256);     OK(!validate_header(v, "h", e, sizeof e), "header 256 rejected");
+    FILL("sha256//", 1023); OK(validate_pinned_key(v, "p", e, sizeof e), "pin 1023 ok");
+    FILL("sha256//", 1024); OK(!validate_pinned_key(v, "p", e, sizeof e), "pin 1024 rejected");
+    #undef FILL
+    OK(!validate_url("https://", "u", e, sizeof e), "url without host rejected");
+    OK(!validate_url("https:///x", "u", e, sizeof e), "url with empty host rejected");
+}
+
+static void test_axis_response_error(void)
+{
+    char m[64];
+    OK(axis_response_error("<VirtualInputResponse><Error><GeneralError><ErrorCode>20"
+        "</ErrorCode><ErrorDescription>\n\t Port must be an integer \n</ErrorDescription>"
+        "</GeneralError></Error>", m, sizeof m), "VI error body detected");
+    OK(strcmp(m, "Port must be an integer") == 0, "VI error text trimmed");
+    OK(axis_response_error("# Error: bad action\r\n", m, sizeof m), "port.cgi error detected");
+    OK(axis_response_error("<Error></Error>", m, sizeof m), "bare Error element detected");
+    OK(!axis_response_error("<VirtualInputResponse><Success><ActivateSuccess>"
+        "<StateChanged>true</StateChanged></ActivateSuccess></Success>", m, sizeof m),
+        "VI success passes");
+    OK(!axis_response_error("", m, sizeof m), "empty body passes");
+    char tiny[5];
+    OK(axis_response_error("# Error: long text", tiny, sizeof tiny) && strlen(tiny) == 4,
+       "message bounded");
 }
 
 static void test_validate_misc(void)
@@ -181,6 +224,8 @@ int main(void)
     test_validate_url();
     test_validate_header();
     test_validate_misc();
+    test_length_limits();
+    test_axis_response_error();
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

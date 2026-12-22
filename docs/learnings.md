@@ -1,4 +1,4 @@
-# Learnings: Anti-Tailgating ACAP
+# Learnings: AOA Entry Verify ACAP
 
 Confirmed findings from development and integration work. These capture decisions, surprises, and tribal knowledge that is not obvious from the source code or Axis documentation.
 
@@ -41,11 +41,11 @@ Action rules on the A1210 must be configured programmatically via SOAP. There is
 import requests
 from requests.auth import HTTPDigestAuth
 
-with open('app/Anti-Tailgating_1_0_0_aarch64.eap', 'rb') as f:
+with open('app/AOA_Entry_Verify_1_2_0_aarch64.eap', 'rb') as f:
     r = requests.post(
         'http://192.168.1.238/axis-cgi/applications/upload.cgi',
         auth=HTTPDigestAuth('admin', 'admin'),
-        files={'packfil': ('Anti-Tailgating_1_0_0_aarch64.eap', f, 'application/octet-stream')}
+        files={'packfil': ('AOA_Entry_Verify_1_2_0_aarch64.eap', f, 'application/octet-stream')}
     )
 ```
 
@@ -67,7 +67,7 @@ Re-enable this after firmware upgrades if needed.
 
 Declaring an event with `ax_event_handler_declare(..., TRUE, ...)` creates a stateful (property) event rather than a pulse event. Key behaviors:
 
-- The event appears immediately as a trigger option in the camera's action rule system under "Application → Anti-Tailgating → TailgatingAlarm"
+- The event appears immediately as a trigger option in the camera's action rule system under "Application → AOA Entry Verify → TailgatingAlarm"
 - The event must be declared from the GLib main loop thread (i.e., during application initialization, not from a CivetWeb thread)
 - The camera retains the last known state of the event across sends
 
@@ -152,7 +152,7 @@ For the door controller integration, this is not needed: the A1210 action rule f
 > bypassed device authentication entirely. Current builds bind CivetWeb to
 > `127.0.0.1:8080` only, and **every** caller (web UI, door controllers, VMS,
 > scripts) goes through the authenticated reverse proxy:
-> `/local/antitailgate/admin/*` (admin) and `/local/antitailgate/ingest/*`
+> `/local/aoa_entryverify/admin/*` (admin) and `/local/aoa_entryverify/ingest/*`
 > (operator). The proxy has been reliable on AXIS OS 12.x once the files in
 > the package have sane permissions (see the WSL/777 note in the guidance).
 > See [api-reference.md](api-reference.md).

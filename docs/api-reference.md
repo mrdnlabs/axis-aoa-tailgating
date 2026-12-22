@@ -1,25 +1,25 @@
-# API Reference: Anti-Tailgating ACAP
+# API Reference: AOA Entry Verify ACAP
 
 All endpoints are served **only** through the Axis reverse proxy (TLS + device
 authentication). The embedded web server binds `127.0.0.1:8080` and is **not**
 reachable from the network — there is no direct `:8080` access.
 
 ```
-https://<camera-ip>/local/antitailgate/<role>/<endpoint>
+https://<camera-ip>/local/aoa_entryverify/<role>/<endpoint>
 ```
 
 Two roles, enforced by the device at the proxy layer:
 
 | Prefix | Access level | Endpoints |
 |---|---|---|
-| `/local/antitailgate/ingest/` | **operator** | `badge-read` |
-| `/local/antitailgate/admin/`  | **admin**    | everything else |
+| `/local/aoa_entryverify/ingest/` | **operator** | `badge-read` |
+| `/local/aoa_entryverify/admin/`  | **admin**    | everything else |
 
 ### Request rules
 
 - **Mutating endpoints require `POST`.** A `GET` to one returns `405`.
 - **Admin mutating endpoints require** `Content-Type: application/json` **and**
-  `X-Requested-With: antitailgate` (CSRF defense). Missing/ wrong → `415` / `403`.
+  `X-Requested-With: aoa_entryverify` (CSRF defense). Missing/ wrong → `415` / `403`.
 - The ingest `badge-read` endpoint requires `POST`; a body, if present, must be
   `application/json`. An empty `POST` is accepted (mints an anonymous token).
 - **Cross-site browser requests are rejected (`403`)** on every mutating
@@ -48,11 +48,11 @@ Creates one access token. Optional JSON body enriches the event history.
 curl -k --anyauth -u "$U:$P" -X POST \
   -H "Content-Type: application/json" \
   -d '{"door":"Front Door","card":"ABC123"}' \
-  "https://$CAM/local/antitailgate/ingest/badge-read"
+  "https://$CAM/local/aoa_entryverify/ingest/badge-read"
 
 # bodyless trigger (anonymous token)
 curl -k --anyauth -u "$U:$P" -X POST \
-  "https://$CAM/local/antitailgate/ingest/badge-read"
+  "https://$CAM/local/aoa_entryverify/ingest/badge-read"
 ```
 
 `200`: `{"status":"ok","message":"Token created","token_count":1,"badge_id":"ABC123","source":"Front Door"}`
@@ -66,8 +66,8 @@ Requires the CSRF header.
 
 ```sh
 curl -k --anyauth -u "$U:$P" -X POST \
-  -H "Content-Type: application/json" -H "X-Requested-With: antitailgate" \
-  "https://$CAM/local/antitailgate/admin/threshold-crossing"
+  -H "Content-Type: application/json" -H "X-Requested-With: aoa_entryverify" \
+  "https://$CAM/local/aoa_entryverify/admin/threshold-crossing"
 ```
 
 `200`: `{"status":"ok","outcome":"authorized|alarm","tokens_remaining":N}`
@@ -77,7 +77,7 @@ curl -k --anyauth -u "$U:$P" -X POST \
 ## GET `/admin/status`  (admin)
 
 ```sh
-curl -k --anyauth -u "$U:$P" "https://$CAM/local/antitailgate/admin/status"
+curl -k --anyauth -u "$U:$P" "https://$CAM/local/aoa_entryverify/admin/status"
 ```
 
 ```json
@@ -124,25 +124,30 @@ values — only `…Configured` booleans:
 `POST` is **two-phase**: every field is validated first; if any field is
 invalid the whole request is rejected with `400` and **nothing** is persisted.
 Only changed fields are written. Unknown fields are rejected. If the device
-fails to store a field, the response is `500` naming it (the other changes are
-kept and reported; the in-memory state never claims an unstored value).
+fails to store a field, the response is `500` naming it; other changes may have
+been saved, so read the configuration back. Secrets are written first, and if
+one fails nothing else is written, so a new destination is never paired with an
+old credential. Values longer than their limit (URL and payload 1023, header
+255, user name and password 127) are rejected, never shortened.
 
 Cross-field rules (all `400`):
 - `AlarmActionTlsMode: "pin"` requires a pinned key (stored or in the request).
 - `custom_http`: `http` mode needs an `http://` URL; the TLS modes need `https://`.
 - **Secret binding.** Changing where a stored credential would be sent — a new
   host / URL origin, a weaker TLS mode (verify/pin → noverify → http), or a
-  different pinned key — requires re-entering `AlarmActionPass` (and, for
+  different pinned key (including one stored earlier, when `pin` mode is
+  switched on) — requires re-entering `AlarmActionPass` (and, for
   `custom_http`, `AlarmActionHeader`) or explicitly clearing it. A stored
-  secret is never silently carried to a new destination.
+  secret is never silently carried to a new destination. Switching to a device
+  action on a new host drops a stored header, which device actions never use.
 
 ```sh
 curl -k --anyauth -u "$U:$P" -X POST \
-  -H "Content-Type: application/json" -H "X-Requested-With: antitailgate" \
+  -H "Content-Type: application/json" -H "X-Requested-With: aoa_entryverify" \
   -d '{"TokenExpirationSeconds":10,"AlarmActionType":"custom_http",
        "AlarmActionTlsMode":"pin","AlarmActionUrl":"https://host/hook",
        "AlarmActionPin":"sha256//BASE64…"}' \
-  "https://$CAM/local/antitailgate/admin/config"
+  "https://$CAM/local/aoa_entryverify/admin/config"
 ```
 
 `200`: `{"status":"ok","updated":["TokenExpirationSeconds",…]}`
@@ -192,9 +197,10 @@ stateful alarm. `200`.
 
 ## POST `/admin/reset-defaults`  (admin)
 
-Restores default configuration and clears runtime state. `200`.
+Restores default configuration and clears runtime state. `200`. `500` if a default
+could not be stored (the old value would return after a restart).
 
 ## GET `/admin/test`  (admin)
 
-Liveness check: `{"status":"ok","app":"antitailgate","version":"1.1.0"}`.
+Liveness check: `{"status":"ok","app":"aoa_entryverify","version":"1.2.0"}`.
 (For subsystem health use `/admin/status` → `health`.)

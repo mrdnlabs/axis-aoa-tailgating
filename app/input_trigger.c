@@ -109,14 +109,14 @@ static void on_digital_input(guint subscription, AXEvent *event, gpointer user_d
     }
 
     if (g_last_edge_us && now - g_last_edge_us < DEBOUNCE_US) {
-        syslog(LOG_INFO, "antitailgate: I/O port %d edge ignored (debounce)",
+        syslog(LOG_INFO, "aoa_entryverify: I/O port %d edge ignored (debounce)",
                g_current_port);
         ax_event_free(event);
         return;
     }
     g_last_edge_us = now;
 
-    syslog(LOG_INFO, "antitailgate: I/O port %d rising edge — creating token",
+    syslog(LOG_INFO, "aoa_entryverify: I/O port %d rising edge — creating token",
            g_current_port);
     char source[32];
     snprintf(source, sizeof source, "IO Port %d", g_current_port + 1);
@@ -155,7 +155,7 @@ static bool do_subscribe(int port)
     if (!g_event_handler) {
         g_event_handler = ax_event_handler_new();
         if (!g_event_handler) {
-            syslog(LOG_WARNING, "antitailgate: ax_event_handler_new() failed for I/O input");
+            syslog(LOG_WARNING, "aoa_entryverify: ax_event_handler_new() failed for I/O input");
             return false;
         }
     }
@@ -163,7 +163,7 @@ static bool do_subscribe(int port)
     AXEventKeyValueSet *kv = build_key_set(port);
     if (!ax_event_handler_subscribe(g_event_handler, kv, &g_subscription_id,
                                     on_digital_input, NULL, &err)) {
-        syslog(LOG_WARNING, "antitailgate: I/O input subscribe failed (%s)",
+        syslog(LOG_WARNING, "aoa_entryverify: I/O input subscribe failed (%s)",
                err ? err->message : "unknown");
         if (err) g_error_free(err);
         ax_event_key_value_set_free(kv);
@@ -176,7 +176,7 @@ static bool do_subscribe(int port)
     g_last_edge_us = 0;
     g_baseline_pending = TRUE;
     health_set(port);
-    syslog(LOG_INFO, "antitailgate: subscribed to I/O port %d (shown as Port %d)",
+    syslog(LOG_INFO, "aoa_entryverify: subscribed to I/O port %d (shown as Port %d)",
            port, port + 1);
     return true;
 }
@@ -198,7 +198,7 @@ bool input_trigger_resubscribe(const char *port)
     }
     int p = parse_port(port);
     if (p < 0) {
-        syslog(LOG_WARNING, "antitailgate: invalid I/O port '%s'; input trigger off",
+        syslog(LOG_WARNING, "aoa_entryverify: invalid I/O port '%s'; input trigger off",
                port);
         unsubscribe_current();
         return false;
@@ -209,13 +209,4 @@ bool input_trigger_resubscribe(const char *port)
 
     unsubscribe_current();
     return do_subscribe(p);
-}
-
-void input_trigger_cleanup(void)
-{
-    unsubscribe_current();
-    if (g_event_handler) {
-        ax_event_handler_free(g_event_handler);
-        g_event_handler = NULL;
-    }
 }

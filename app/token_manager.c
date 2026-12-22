@@ -123,7 +123,7 @@ void token_manager_init(int expiration_seconds)
     g_alarm_count  = 0;
     g_next_token_id = 1;
     g_next_alarm_id = 1;
-    syslog(LOG_INFO, "antitailgate: token_manager initialized (TTL=%ds)",
+    syslog(LOG_INFO, "aoa_entryverify: token_manager initialized (TTL=%ds)",
            expiration_seconds);
 }
 
@@ -162,9 +162,9 @@ int token_add(const char *badge_id, const char *source)
     g_mutex_unlock(&g_mutex);
 
     if (dropped)
-        syslog(LOG_WARNING, "antitailgate: token queue full (%d), dropped oldest",
+        syslog(LOG_WARNING, "aoa_entryverify: token queue full (%d), dropped oldest",
                MAX_TOKENS);
-    syslog(LOG_INFO, "antitailgate: token created (badge=%s, source=%s, TTL=%ds, count=%d)",
+    syslog(LOG_INFO, "aoa_entryverify: token created (badge=%s, source=%s, TTL=%ds, count=%d)",
            badge_id ? badge_id : "unknown", src, ttl, count);
     return count;
 }
@@ -181,7 +181,7 @@ bool token_consume(const char *source)
         g_stat_alarms++;
         g_mutex_unlock(&g_mutex);
 
-        syslog(LOG_WARNING, "antitailgate: TAILGATING ALARM (source=%s)",
+        syslog(LOG_WARNING, "aoa_entryverify: TAILGATING ALARM (source=%s)",
                source ? source : "unknown");
         return false;
     }
@@ -200,7 +200,7 @@ bool token_consume(const char *source)
 
     g_mutex_unlock(&g_mutex);
 
-    syslog(LOG_INFO, "antitailgate: authorized entry (badge=%s, source=%s)",
+    syslog(LOG_INFO, "aoa_entryverify: authorized entry (badge=%s, source=%s)",
            badge_id, source ? source : "unknown");
     return true;
 }
@@ -275,7 +275,7 @@ void history_clear(void)
     g_event_count = 0;
     g_alarm_count = 0;
     g_mutex_unlock(&g_mutex);
-    syslog(LOG_INFO, "antitailgate: history cleared");
+    syslog(LOG_INFO, "aoa_entryverify: history cleared");
 }
 
 void token_clear_all(void)
@@ -283,7 +283,7 @@ void token_clear_all(void)
     g_mutex_lock(&g_mutex);
     g_token_count = 0;
     g_mutex_unlock(&g_mutex);
-    syslog(LOG_INFO, "antitailgate: all tokens cleared");
+    syslog(LOG_INFO, "aoa_entryverify: all tokens cleared");
 }
 
 void token_set_expiration(int seconds)
@@ -295,7 +295,7 @@ void token_set_expiration(int seconds)
     g_expiration_seconds = seconds;
     g_mutex_unlock(&g_mutex);
     if (changed)
-        syslog(LOG_INFO, "antitailgate: token TTL updated to %ds "
+        syslog(LOG_INFO, "aoa_entryverify: token TTL updated to %ds "
                "(applies to new tokens)", seconds);
 }
 

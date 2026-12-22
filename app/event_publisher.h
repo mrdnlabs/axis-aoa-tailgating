@@ -20,7 +20,5 @@ bool event_publisher_init(void);
  */
 void event_publisher_send_alarm(bool active);
 
-/**
- * Clean up the event publisher.
- */
-void event_publisher_cleanup(void);
+/** At exit: clear a still-raised alarm.  Main loop thread only. */
+void event_publisher_shutdown(void);

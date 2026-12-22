@@ -9,14 +9,14 @@
        requests server-side instead.) -->
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'" />
-  <title>Anti-Tailgating</title>
+  <title>AOA Entry Verify</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
 
 <header>
-  <h1>Anti-Tailgating</h1>
-  <span class="badge">v1.1.0</span>
+  <h1>AOA Entry Verify</h1>
+  <span class="badge">v1.2.0</span>
   <span id="poll-indicator" title="Polling active"></span>
 </header>
 
@@ -233,6 +233,7 @@
               <input type="password" id="cfg-alarm-header" autocomplete="new-password"
                      placeholder="Authorization: Bearer …" />
               <span class="hint" id="cfg-alarm-header-status">Leave blank to keep the saved header.</span>
+              <button type="button" data-action="clear-header">Clear Saved Header</button>
             </div>
             <div class="form-field" style="grid-column: 1 / -1">
               <label for="cfg-alarm-payload">Payload (POST/PUT body)</label>

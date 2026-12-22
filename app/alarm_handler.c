@@ -3,6 +3,7 @@
 #include "event_publisher.h"
 #include "settings.h"
 #include "token_manager.h"
+#include "validate.h"
 
 #include <curl/curl.h>
 #include <errno.h>
@@ -56,10 +57,22 @@ static void workers_remove(void)
     pthread_mutex_unlock(&g_workers_mtx);
 }
 
-static size_t discard_cb(void *ptr, size_t size, size_t nmemb, void *userdata)
+/* First part of the peer's reply; the rest is read and dropped. */
+typedef struct {
+    char   data[4096];
+    size_t len;
+} Reply;
+
+static size_t reply_cb(void *ptr, size_t size, size_t nmemb, void *userdata)
 {
-    (void)ptr; (void)userdata;
-    return size * nmemb;
+    Reply *r = userdata;
+    size_t n = size * nmemb;
+    size_t room = sizeof r->data - 1 - r->len;
+    size_t take = n < room ? n : room;
+    memcpy(r->data + r->len, ptr, take);
+    r->len += take;
+    r->data[r->len] = '\0';
+    return n;
 }
 
 /* Abort in-flight transfers promptly once shutdown starts. */
@@ -80,7 +93,7 @@ typedef struct {
     char         header[256];
     char         pin[1024];
     AlarmTlsMode tls;
-    bool         is_test;
+    bool         device_api;   /* VAPIX peer: check the reply body too */
     uint64_t     alarm_id;
 } Job;
 
@@ -115,28 +128,47 @@ static void sanitize_url_for_log(const char *in, char *out, size_t out_len)
     out[sl + 3 + al] = '\0';
 }
 
-/* Perform one request.  Returns HTTP status, or 0 on transport error. */
-static long do_curl_request(const Job *j, const char *url)
+/* A JSON body needs a JSON content type (libcurl's default for a POST is
+ * form-urlencoded, which Teams/Slack-style webhooks reject).  There is only
+ * one custom header, usually Authorization, so add it here. */
+static bool needs_json_content_type(const Job *j)
 {
+    if (strcmp(j->method, "POST") != 0 && strcmp(j->method, "PUT") != 0)
+        return false;
+    const char *p = j->payload + strspn(j->payload, " ");
+    return (*p == '{' || *p == '[') &&
+           g_ascii_strncasecmp(j->header, "Content-Type:", 13) != 0;
+}
+
+/* Perform one request.  Returns true if the peer accepted it; status gets a
+ * short human-readable result either way. */
+static bool do_curl_request(const Job *j, const char *url,
+                            char *status, size_t status_len)
+{
+    g_strlcpy(status, "No response (connection, TLS, or pin failure; "
+              "see the device log)", status_len);
+
     /* Fail closed: "pin" with no pin would otherwise be an unauthenticated
      * connection (VERIFYPEER=0) that looks like a pinned one. */
     if (j->tls == TLS_PIN && !j->pin[0]) {
-        syslog(LOG_ERR, "antitailgate: alarm action refused: pin mode without a pin");
-        return 0;
+        syslog(LOG_ERR, "aoa_entryverify: alarm action refused: pin mode without a pin");
+        return false;
     }
 
     CURL *curl = curl_easy_init();
     if (!curl) {
-        syslog(LOG_ERR, "antitailgate: alarm action: curl_easy_init failed");
-        return 0;
+        syslog(LOG_ERR, "aoa_entryverify: alarm action: curl_easy_init failed");
+        return false;
     }
+    Reply reply = { .len = 0 };
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, reply_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &reply);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "antitailgate/" APP_VERSION);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "aoa_entryverify/" APP_VERSION);
     /* No redirects on a credentialed request: a redirect can re-target it
      * (and its auth / body) to another host, or downgrade https->http. */
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
@@ -195,26 +227,33 @@ static long do_curl_request(const Job *j, const char *url)
     }
 
     struct curl_slist *headers = NULL;
-    if (j->header[0]) {
-        headers = curl_slist_append(NULL, j->header);
+    if (j->header[0])
+        headers = curl_slist_append(headers, j->header);
+    if (needs_json_content_type(j))
+        headers = curl_slist_append(headers, "Content-Type: application/json");
+    if (headers)
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    }
 
     CURLcode res = curl_easy_perform(curl);
-    long http_code = 0;
-    if (res != CURLE_OK)
-        syslog(LOG_ERR, "antitailgate: alarm action failed: %s", curl_easy_strerror(res));
-    else
+    bool ok = false;
+    if (res != CURLE_OK) {
+        syslog(LOG_ERR, "aoa_entryverify: alarm action failed: %s", curl_easy_strerror(res));
+    } else {
+        long http_code = 0;
+        char why[96];
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+        ok = (http_code >= 200 && http_code < 300);
+        if (ok && j->device_api && axis_response_error(reply.data, why, sizeof why)) {
+            ok = false;
+            snprintf(status, status_len, "Device refused the request: %s", why);
+        } else {
+            snprintf(status, status_len, "HTTP %ld", http_code);
+        }
+    }
 
     if (headers) curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
-    return http_code;
-}
-
-static const char *status_for(long code)
-{
-    return (code >= 200 && code < 300) ? "request_succeeded" : "request_failed";
+    return ok;
 }
 
 static void *alarm_worker(void *arg)
@@ -222,12 +261,14 @@ static void *alarm_worker(void *arg)
     Job *j = arg;
     char safe[1024];
     sanitize_url_for_log(j->url, safe, sizeof safe);
-    syslog(LOG_INFO, "antitailgate: alarm action: %s %s", j->method, safe);
+    syslog(LOG_INFO, "aoa_entryverify: alarm action: %s %s", j->method, safe);
 
-    long code = do_curl_request(j, j->url);
-    syslog(LOG_INFO, "antitailgate: alarm action completed: HTTP %ld", code);
+    char status[160];
+    bool ok = do_curl_request(j, j->url, status, sizeof status);
+    syslog(ok ? LOG_INFO : LOG_WARNING, "aoa_entryverify: alarm action %s: %s",
+           ok ? "completed" : "FAILED", status);
     if (j->alarm_id)
-        alarm_record_update(j->alarm_id, status_for(code));
+        alarm_record_update(j->alarm_id, ok ? "request_succeeded" : "request_failed");
 
     job_free(j);
     workers_remove();
@@ -264,7 +305,7 @@ bool alarm_handler_drain(int timeout_ms)
 
     if (left)
         syslog(LOG_WARNING,
-               "antitailgate: %d alarm worker(s) still in flight after %d ms",
+               "aoa_entryverify: %d alarm worker(s) still in flight after %d ms",
                left, timeout_ms);
     return left == 0;
 }
@@ -286,11 +327,11 @@ void alarm_handler_cleanup(void)
 
 /* Fill a Job from the snapshot for the current action type.  Returns false
  * (reason in err) if the action is not configured / not dispatchable. */
-static bool job_from_settings(const Settings *s, bool is_test, Job *j,
-                              char *err, size_t err_len)
+static bool job_from_settings(const Settings *s, Job *j, char *err, size_t err_len)
 {
     memset(j, 0, sizeof *j);
-    j->is_test = is_test;
+    j->device_api = (s->alarm_type == ALARM_VIRTUAL_INPUT ||
+                     s->alarm_type == ALARM_A9210_OUTPUT);
     j->tls = s->alarm_tls;
     if (!settings_build_alarm_urls(s, j->url, sizeof j->url, err, err_len))
         return false;
@@ -309,7 +350,7 @@ static bool job_from_settings(const Settings *s, bool is_test, Job *j,
 
 void alarm_handler_notify(bool is_test)
 {
-    syslog(LOG_INFO, "antitailgate: alarm fired (test=%d)", is_test);
+    syslog(LOG_INFO, "aoa_entryverify: alarm fired (test=%d)", is_test);
 
     /* The stateful TailgatingAlarm is the canonical notification and fires
      * for every real tailgate, independent of the optional HTTP action.
@@ -344,8 +385,8 @@ void alarm_handler_notify(bool is_test)
         char err[128];
         Job *j = calloc(1, sizeof *j);
         if (!j) { if (alarm_id) alarm_record_update(alarm_id, "dispatch_failed"); goto done; }
-        if (!job_from_settings(&s, is_test, j, err, sizeof err)) {
-            syslog(LOG_ERR, "antitailgate: alarm action not dispatched: %s", err);
+        if (!job_from_settings(&s, j, err, sizeof err)) {
+            syslog(LOG_ERR, "aoa_entryverify: alarm action not dispatched: %s", err);
             if (alarm_id) alarm_record_update(alarm_id, "dispatch_failed");
             job_free(j);
             goto done;
@@ -353,7 +394,7 @@ void alarm_handler_notify(bool is_test)
         j->alarm_id = alarm_id;
 
         if (!workers_try_add()) {
-            syslog(LOG_WARNING, "antitailgate: alarm worker cap reached / shutting down");
+            syslog(LOG_WARNING, "aoa_entryverify: alarm worker cap reached / shutting down");
             if (alarm_id) alarm_record_update(alarm_id, "dispatch_failed");
             job_free(j);
             goto done;
@@ -364,7 +405,7 @@ void alarm_handler_notify(bool is_test)
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&attr, 256 * 1024);
         if (pthread_create(&tid, &attr, alarm_worker, j) != 0) {
-            syslog(LOG_ERR, "antitailgate: failed to create alarm worker");
+            syslog(LOG_ERR, "aoa_entryverify: failed to create alarm worker");
             if (alarm_id) alarm_record_update(alarm_id, "dispatch_failed");
             job_free(j);
             workers_remove();
@@ -383,19 +424,13 @@ bool alarm_handler_test(char *status, size_t status_len)
     char err[128];
     Job j;
     bool ok = false;
-    if (!job_from_settings(&s, true, &j, err, sizeof err)) {
+    if (!job_from_settings(&s, &j, err, sizeof err)) {
         g_strlcpy(status, err, status_len);
     } else {
         char safe[1024];
         sanitize_url_for_log(j.url, safe, sizeof safe);
-        syslog(LOG_INFO, "antitailgate: alarm action TEST: %s %s", j.method, safe);
-        long code = do_curl_request(&j, j.url);
-        if (code)
-            snprintf(status, status_len, "HTTP %ld", code);
-        else
-            g_strlcpy(status, "No response (connection, TLS, or pin failure; "
-                      "see the device log)", status_len);
-        ok = (code >= 200 && code < 300);
+        syslog(LOG_INFO, "aoa_entryverify: alarm action TEST: %s %s", j.method, safe);
+        ok = do_curl_request(&j, j.url, status, status_len);
     }
     explicit_bzero(&j, sizeof j);
     settings_wipe(&s);

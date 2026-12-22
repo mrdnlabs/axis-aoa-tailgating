@@ -27,13 +27,13 @@ bool event_publisher_init(void)
 
     g_pub_handler = ax_event_handler_new();
     if (!g_pub_handler) {
-        syslog(LOG_WARNING, "antitailgate: event_publisher: ax_event_handler_new() failed");
+        syslog(LOG_WARNING, "aoa_entryverify: event_publisher: ax_event_handler_new() failed");
         return false;
     }
 
     /* Build the event key-value schema.
      * Topic path:
-     *   tnsaxis:CameraApplicationPlatform/antitailgate/TailgatingAlarm
+     *   tnsaxis:CameraApplicationPlatform/aoa_entryverify/TailgatingAlarm
      * Data key: active (bool, stateful)
      */
     AXEventKeyValueSet *kv = ax_event_key_value_set_new();
@@ -43,7 +43,7 @@ bool event_publisher_init(void)
         AX_VALUE_TYPE_STRING, NULL);
 
     ax_event_key_value_set_add_key_value(kv,
-        "topic1", "tnsaxis", "antitailgate",
+        "topic1", "tnsaxis", "aoa_entryverify",
         AX_VALUE_TYPE_STRING, NULL);
 
     ax_event_key_value_set_add_key_value(kv,
@@ -70,7 +70,7 @@ bool event_publisher_init(void)
                                   NULL,
                                   &err)) {
         syslog(LOG_WARNING,
-               "antitailgate: event_publisher: declare failed: %s",
+               "aoa_entryverify: event_publisher: declare failed: %s",
                err ? err->message : "unknown");
         if (err) g_error_free(err);
         ax_event_key_value_set_free(kv);
@@ -82,7 +82,7 @@ bool event_publisher_init(void)
     ax_event_key_value_set_free(kv);
     g_atomic_int_set(&g_initialized, 1);
     syslog(LOG_INFO,
-           "antitailgate: event_publisher: declared TailgatingAlarm event (id=%u)",
+           "aoa_entryverify: event_publisher: declared TailgatingAlarm event (id=%u)",
            g_declaration_id);
     return true;
 }
@@ -106,11 +106,11 @@ static void send_event_now(bool active)
 
     if (!ax_event_handler_send_event(g_pub_handler, g_declaration_id, event, NULL)) {
         syslog(LOG_WARNING,
-               "antitailgate: event_publisher: send_event failed (active=%d)", active);
+               "aoa_entryverify: event_publisher: send_event failed (active=%d)", active);
     } else {
         g_alarm_active = active;
         syslog(LOG_INFO,
-               "antitailgate: TailgatingAlarm event sent (active=%d)", active);
+               "aoa_entryverify: TailgatingAlarm event sent (active=%d)", active);
     }
 
     ax_event_free(event);
@@ -170,19 +170,14 @@ void event_publisher_send_alarm(bool active)
 /* Cleanup                                                            */
 /* ------------------------------------------------------------------ */
 
-void event_publisher_cleanup(void)
+void event_publisher_shutdown(void)
 {
     if (g_clear_source_id != 0) {
         g_source_remove(g_clear_source_id);
         g_clear_source_id = 0;
     }
-    if (g_pub_handler) {
-        if (g_declaration_id)
-            ax_event_handler_undeclare(g_pub_handler, g_declaration_id, NULL);
-        ax_event_handler_free(g_pub_handler);
-        g_pub_handler = NULL;
-        g_declaration_id = 0;
-    }
+    /* Don't leave rules or the VMS looking at a raised alarm. */
+    if (event_publisher_ready() && g_alarm_active)
+        send_event_now(false);
     g_atomic_int_set(&g_initialized, 0);
-    g_alarm_active = false;
 }

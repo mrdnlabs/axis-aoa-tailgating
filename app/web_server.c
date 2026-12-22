@@ -17,10 +17,10 @@
 #include <syslog.h>
 #include <time.h>
 
-#define ADMIN_PROXY_PFX   "/local/antitailgate/admin"
-#define INGEST_PROXY_PFX  "/local/antitailgate/ingest"
+#define ADMIN_PROXY_PFX   "/local/aoa_entryverify/admin"
+#define INGEST_PROXY_PFX  "/local/aoa_entryverify/ingest"
 #define CSRF_HEADER_NAME  "X-Requested-With"
-#define CSRF_HEADER_VALUE "antitailgate"
+#define CSRF_HEADER_VALUE "aoa_entryverify"
 #define MAX_BODY_BYTES    65536
 
 static struct mg_context *g_ctx = NULL;
@@ -37,6 +37,7 @@ static const char *http_reason(int code)
         case 413: return "Payload Too Large";
         case 415: return "Unsupported Media Type";
         case 500: return "Internal Server Error";
+        case 502: return "Bad Gateway";
         default:  return (code >= 200 && code < 300) ? "OK" : "Error";
     }
 }
@@ -70,7 +71,7 @@ static void audit_log(struct mg_connection *conn, const char *action)
 {
     const struct mg_request_info *ri = mg_get_request_info(conn);
     const char *xff  = mg_get_header(conn, "X-Forwarded-For");
-    syslog(LOG_NOTICE, "antitailgate: audit action=%s remote=%s xff=%s",
+    syslog(LOG_NOTICE, "aoa_entryverify: audit action=%s remote=%s xff=%s",
            action,
            (ri && ri->remote_addr[0]) ? ri->remote_addr : "?",
            xff ? xff : "-");
@@ -85,7 +86,7 @@ static bool reject_cross_site(struct mg_connection *conn)
 {
     const char *sfs = mg_get_header(conn, "Sec-Fetch-Site");
     if (sfs && strcmp(sfs, "same-origin") != 0 && strcmp(sfs, "none") != 0) {
-        syslog(LOG_WARNING, "antitailgate: rejected cross-site request (Sec-Fetch-Site=%.32s)",
+        syslog(LOG_WARNING, "aoa_entryverify: rejected cross-site request (Sec-Fetch-Site=%.32s)",
                sfs);
         send_error(conn, 403, "Cross-site request rejected");
         return true;
@@ -100,7 +101,7 @@ static bool reject_cross_site(struct mg_connection *conn)
         /* X-Forwarded-Host may be a comma list; the first entry is the client's. */
         size_t fl = strcspn(fhost, ", ");
         if (strlen(o) != fl || g_ascii_strncasecmp(o, fhost, fl) != 0) {
-            syslog(LOG_WARNING, "antitailgate: rejected cross-origin request");
+            syslog(LOG_WARNING, "aoa_entryverify: rejected cross-origin request");
             send_error(conn, 403, "Cross-origin request rejected");
             return true;
         }
@@ -136,7 +137,7 @@ static int begin_request_callback(struct mg_connection *conn)
     if (ri->request_uri && strchr(ri->request_uri, '\\'))
         bad = true;
     if (bad) {
-        syslog(LOG_WARNING, "antitailgate: rejected non-canonical path '%s'",
+        syslog(LOG_WARNING, "aoa_entryverify: rejected non-canonical path '%s'",
                ri->request_uri ? ri->request_uri : "?");
         send_error(conn, 400, "Bad request path");
         return 1;
@@ -472,7 +473,7 @@ static int handler_test(struct mg_connection *conn, void *cbdata)
 {
     (void)cbdata;
     send_json(conn, 200,
-              "{\"status\":\"ok\",\"app\":\"antitailgate\",\"version\":\"" APP_VERSION "\"}");
+              "{\"status\":\"ok\",\"app\":\"aoa_entryverify\",\"version\":\"" APP_VERSION "\"}");
     return 200;
 }
 
@@ -495,10 +496,14 @@ static int handler_reset_defaults(struct mg_connection *conn, void *cbdata)
     if (!require_mutating_request(conn, true))
         return 400;
     audit_log(conn, "reset-defaults");
-    settings_reset_defaults();
+    bool saved = settings_reset_defaults();
     token_clear_all();
     history_clear();
     event_publisher_send_alarm(false);
+    if (!saved) {
+        send_error(conn, 500, "Some defaults could not be saved; see the device log");
+        return 500;
+    }
     send_json(conn, 200, "{\"status\":\"ok\",\"message\":\"Reset to defaults\"}");
     return 200;
 }
@@ -544,7 +549,7 @@ bool web_server_init(int port)
 
     g_ctx = mg_start(&callbacks, NULL, options);
     if (!g_ctx) {
-        syslog(LOG_ERR, "antitailgate: CivetWeb failed to start on 127.0.0.1:8080");
+        syslog(LOG_ERR, "aoa_entryverify: CivetWeb failed to start on 127.0.0.1:8080");
         return false;
     }
 
@@ -560,7 +565,7 @@ bool web_server_init(int port)
     register_handler(ADMIN_PROXY_PFX  "/reset-defaults",     handler_reset_defaults);
     register_handler(ADMIN_PROXY_PFX  "/test-alarm-action",  handler_test_alarm_action);
 
-    syslog(LOG_INFO, "antitailgate: CivetWeb started on 127.0.0.1:8080");
+    syslog(LOG_INFO, "aoa_entryverify: CivetWeb started on 127.0.0.1:8080");
     return true;
 }
 

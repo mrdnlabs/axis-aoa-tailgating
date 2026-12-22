@@ -1,4 +1,4 @@
-PROG    = antitailgate
+PROG    = aoa_entryverify
 SRCS    = main.c \
           config.c \
           settings.c \

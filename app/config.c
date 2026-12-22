@@ -13,7 +13,7 @@
  * AlarmActionPass and other credentials, so mode 0600 owned by APPUSR;
  * writes go through g_file_set_contents_full so a crash mid-write cannot
  * corrupt the file. */
-#define FALLBACK_CONFIG_DIR  "/usr/local/packages/antitailgate/localdata"
+#define FALLBACK_CONFIG_DIR  "/usr/local/packages/aoa_entryverify/localdata"
 #define FALLBACK_CONFIG_PATH FALLBACK_CONFIG_DIR "/config.json"
 
 static AXParameter *g_ax_param = NULL;
@@ -39,7 +39,7 @@ static GKeyFile *fallback_load(void)
          * a warning. */
         if (!err || err->code != G_FILE_ERROR_NOENT) {
             syslog(LOG_WARNING,
-                   "antitailgate: fallback config load failed (%s), "
+                   "aoa_entryverify: fallback config load failed (%s), "
                    "continuing with defaults",
                    err ? err->message : "unknown");
         }
@@ -53,7 +53,7 @@ static char *fallback_get(const char *name, const char *default_val)
 {
     g_mutex_lock(&g_config_mutex);
     GKeyFile *kf = fallback_load();
-    char *value = g_key_file_get_string(kf, "antitailgate", name, NULL);
+    char *value = g_key_file_get_string(kf, "aoa_entryverify", name, NULL);
     g_key_file_free(kf);
     g_mutex_unlock(&g_config_mutex);
     if (!value || !value[0]) {
@@ -67,7 +67,7 @@ static bool fallback_set(const char *name, const char *value)
 {
     g_mutex_lock(&g_config_mutex);
     GKeyFile *kf = fallback_load();
-    g_key_file_set_string(kf, "antitailgate", name, value ? value : "");
+    g_key_file_set_string(kf, "aoa_entryverify", name, value ? value : "");
 
     gsize len = 0;
     char *out = g_key_file_to_data(kf, &len, NULL);
@@ -82,7 +82,7 @@ static bool fallback_set(const char *name, const char *value)
         G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE,
         0600, &err);
     if (!ok) {
-        syslog(LOG_ERR, "antitailgate: fallback config write failed: %s",
+        syslog(LOG_ERR, "aoa_entryverify: fallback config write failed: %s",
                err ? err->message : "unknown");
         if (err) g_error_free(err);
     } else {
@@ -91,7 +91,7 @@ static bool fallback_set(const char *name, const char *value)
          * it in case an older build left a world-readable file behind. */
         if (chmod(FALLBACK_CONFIG_PATH, 0600) != 0) {
             syslog(LOG_WARNING,
-                   "antitailgate: chmod 0600 on fallback config failed");
+                   "aoa_entryverify: chmod 0600 on fallback config failed");
         }
     }
     g_free(out);
@@ -111,7 +111,7 @@ bool config_init(const char *app_name)
     g_ax_param = ax_parameter_new(app_name, &err);
     if (!g_ax_param) {
         syslog(LOG_WARNING,
-               "antitailgate: AXParameter init failed (%s), using file fallback",
+               "aoa_entryverify: AXParameter init failed (%s), using file fallback",
                err ? err->message : "unknown");
         if (err)
             g_error_free(err);
@@ -122,12 +122,12 @@ bool config_init(const char *app_name)
          * traversal.  APPUSR owns this directory. */
         if (g_mkdir_with_parents(FALLBACK_CONFIG_DIR, 0700) != 0) {
             syslog(LOG_ERR,
-                   "antitailgate: cannot create %s (fallback config unusable)",
+                   "aoa_entryverify: cannot create %s (fallback config unusable)",
                    FALLBACK_CONFIG_DIR);
         }
         return true; /* non-fatal */
     }
-    syslog(LOG_INFO, "antitailgate: AXParameter initialized");
+    syslog(LOG_INFO, "aoa_entryverify: AXParameter initialized");
     return true;
 }
 
@@ -177,7 +177,7 @@ bool config_set(const char *name, const char *value)
     bool ok = ax_parameter_set(g_ax_param, name, value, TRUE, &err);
     g_mutex_unlock(&g_config_mutex);
     if (!ok) {
-        syslog(LOG_ERR, "antitailgate: config_set(%s) failed: %s",
+        syslog(LOG_ERR, "aoa_entryverify: config_set(%s) failed: %s",
                name, err ? err->message : "unknown");
         if (err)
             g_error_free(err);

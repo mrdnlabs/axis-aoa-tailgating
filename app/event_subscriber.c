@@ -91,12 +91,12 @@ static void on_line_crossing(guint subscription, AXEvent *event, gpointer user_d
         return;
     }
     if (is_baseline) {
-        syslog(LOG_INFO, "antitailgate: AOA baseline (active on subscribe) ignored");
+        syslog(LOG_INFO, "aoa_entryverify: AOA baseline (active on subscribe) ignored");
         ax_event_free(event);
         return;
     }
 
-    syslog(LOG_INFO, "antitailgate: AOA crossing event received");
+    syslog(LOG_INFO, "aoa_entryverify: AOA crossing event received");
 
     bool authorized = token_consume("aoa");
     if (!authorized)
@@ -139,7 +139,7 @@ static bool do_subscribe(const char *scenario_id)
     if (!ax_event_handler_subscribe(g_event_handler, kv, &g_subscription_id,
                                     on_line_crossing, NULL, &err)) {
         syslog(LOG_WARNING,
-               "antitailgate: AOA subscribe to scenario '%s' failed (%s); "
+               "aoa_entryverify: AOA subscribe to scenario '%s' failed (%s); "
                "retrying every %ds", scenario_id,
                err ? err->message : "unknown", RETRY_INTERVAL_S);
         if (err) g_error_free(err);
@@ -153,7 +153,7 @@ static bool do_subscribe(const char *scenario_id)
     g_subscribed_at_us = g_get_monotonic_time();
     g_baseline_pending = TRUE;
     health_set(true);
-    syslog(LOG_INFO, "antitailgate: subscribed to AOA scenario '%s'", scenario_id);
+    syslog(LOG_INFO, "aoa_entryverify: subscribed to AOA scenario '%s'", scenario_id);
     return true;
 }
 
@@ -170,7 +170,7 @@ static bool reconcile(void)
     if (!g_event_handler) {
         g_event_handler = ax_event_handler_new();
         if (!g_event_handler) {
-            syslog(LOG_WARNING, "antitailgate: ax_event_handler_new() failed for AOA; "
+            syslog(LOG_WARNING, "aoa_entryverify: ax_event_handler_new() failed for AOA; "
                    "retrying every %ds", RETRY_INTERVAL_S);
             return false;
         }
@@ -223,18 +223,4 @@ bool event_subscriber_resubscribe(const char *scenario_id)
     bool ok = reconcile();
     ensure_retry(ok);
     return ok;
-}
-
-void event_subscriber_cleanup(void)
-{
-    if (g_retry_source) { g_source_remove(g_retry_source); g_retry_source = 0; }
-    if (g_event_handler) {
-        if (g_subscription_id)
-            ax_event_handler_unsubscribe(g_event_handler, g_subscription_id, NULL);
-        ax_event_handler_free(g_event_handler);
-        g_event_handler = NULL;
-    }
-    g_subscription_id = 0;
-    g_current_id[0] = '\0';
-    health_set(false);
 }

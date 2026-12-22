@@ -63,8 +63,8 @@ for entry in "${CIVETWEB_FILES[@]}"; do
 done
 echo "CivetWeb ${CIVETWEB_VERSION} verified."
 
-IMAGE_TAG="antitailgate-acap:${ARCH}"
-EAP_NAME="Anti-Tailgating_${APP_VER//./_}_${ARCH}.eap"
+IMAGE_TAG="aoa-entryverify:${ARCH}"
+EAP_NAME="AOA_Entry_Verify_${APP_VER//./_}_${ARCH}.eap"
 
 echo "Building for ${ARCH}..."
 # --no-cache: BuildKit on WSL2 can serve a stale COPY layer when source files

@@ -1,8 +1,8 @@
-# Requirements: Anti-Tailgating ACAP
+# Requirements: AOA Entry Verify ACAP
 
 ## Purpose and Scope
 
-This document defines the requirements for the Anti-Tailgating ACAP — a self-contained Axis Camera Application Platform application that runs directly on an Axis camera. It replaces a Node-RED flow that previously handled anti-tailgating logic on a separate server.
+This document defines the requirements for the AOA Entry Verify ACAP — a self-contained Axis Camera Application Platform application that runs directly on an Axis camera. It replaces a Node-RED flow that previously handled anti-tailgating logic on a separate server.
 
 The application subscribes natively to AXIS Object Analytics (AOA) line crossing events, manages access tokens issued by badge readers or door controllers, detects tailgating (entry without a valid token), and publishes a native Axis event to the camera's event system to drive action rules.
 
@@ -14,7 +14,7 @@ The application subscribes natively to AXIS Object Analytics (AOA) line crossing
 The application SHALL subscribe to AXIS Object Analytics line crossing events via the AXEvent API using a GLib GMainLoop. The AOA scenario ID SHALL be configurable (default: 1).
 
 ### FR-002: Badge Read HTTP Endpoint
-The application SHALL expose an HTTP endpoint (`/local/antitailgate/ingest/badge-read`, operator role, via the device's authenticated reverse proxy) accepting POST requests. A successful request SHALL create one access token. Cross-site browser requests SHALL be rejected.
+The application SHALL expose an HTTP endpoint (`/local/aoa_entryverify/ingest/badge-read`, operator role, via the device's authenticated reverse proxy) accepting POST requests. A successful request SHALL create one access token. Cross-site browser requests SHALL be rejected.
 
 ### FR-003: Access Token Creation with Configurable TTL
 When a badge read is received, the application SHALL create an access token with a Time-To-Live (TTL) configurable via the `TokenExpirationSeconds` parameter (default: 7 seconds). Tokens are held in a FIFO queue.
@@ -26,13 +26,13 @@ When an AOA line crossing event is received, the application SHALL consume the o
 When an AOA line crossing event is received and no valid token exists in the queue, the application SHALL record a tailgating alarm event.
 
 ### FR-006: Native Axis Event on Tailgating Alarm
-When a tailgating alarm is detected, the application SHALL publish a stateful Axis event with topic `tnsaxis:CameraApplicationPlatform/antitailgate/TailgatingAlarm` and key `active` (bool). This event SHALL appear in the camera's System → Events → Rules trigger list as "Application → Anti-Tailgating → TailgatingAlarm" and can drive recordings, relay outputs, PTZ moves, or notifications without any external system.
+When a tailgating alarm is detected, the application SHALL publish a stateful Axis event with topic `tnsaxis:CameraApplicationPlatform/aoa_entryverify/TailgatingAlarm` and key `active` (bool). This event SHALL appear in the camera's System → Events → Rules trigger list as "Application → AOA Entry Verify → TailgatingAlarm" and can drive recordings, relay outputs, PTZ moves, or notifications without any external system.
 
 ### FR-007: Configuration Persistence
 All configuration parameters SHALL persist across application restarts and device reboots using the AXParameter API.
 
 ### FR-008: Web UI via Embedded Server and Apache Reverse Proxy
-The application SHALL serve a web interface. Static HTML/CSS/JS files SHALL be served by Apache at `/local/antitailgate/`. Dynamic API calls SHALL be handled by an embedded CivetWeb HTTP server bound to loopback (`127.0.0.1:8080`) and reached only through the Apache reverse proxy, which enforces device authentication and role (admin / operator). There SHALL be no direct network access to the embedded server.
+The application SHALL serve a web interface. Static HTML/CSS/JS files SHALL be served by Apache at `/local/aoa_entryverify/`. Dynamic API calls SHALL be handled by an embedded CivetWeb HTTP server bound to loopback (`127.0.0.1:8080`) and reached only through the Apache reverse proxy, which enforces device authentication and role (admin / operator). There SHALL be no direct network access to the embedded server.
 
 ### FR-009: Dashboard
 The web UI SHALL display a live dashboard showing:
