@@ -388,3 +388,16 @@ button.danger:hover { background: #3a1a1a; }
 }
 
 #poll-indicator.active { opacity: 1; }
+
+/* Subsystem health warning under the status row (AOA not subscribed, no
+   alarm event declared, ...).  Hidden when everything is healthy. */
+.health-banner {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #fff4e5;
+  border: 1px solid #f0b35a;
+  color: #7a4a00;
+  font-size: 0.9em;
+}
+.health-banner[hidden] { display: none; }

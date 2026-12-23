@@ -2,6 +2,9 @@
 
 #include <stdbool.h>
 
+/** Health snapshot (thread-safe): subscribed 0-based port, or -2 if off. */
+void input_trigger_health(int *port);
+
 /**
  * Initialize digital I/O input trigger subscription.
  * port: "1", "2", etc. or "none"/"disabled" to skip.
@@ -15,7 +18,3 @@ bool input_trigger_init(const char *port);
  */
 bool input_trigger_resubscribe(const char *port);
 
-/**
- * Clean up the I/O input subscription.
- */
-void input_trigger_cleanup(void);

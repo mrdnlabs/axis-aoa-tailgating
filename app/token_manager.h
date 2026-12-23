@@ -9,8 +9,9 @@
 
 typedef struct {
     uint64_t  id;
-    time_t    expiry;
+    int64_t   expiry_mono;  /* g_get_monotonic_time() microseconds; NTP-jump safe */
     char      badge_id[64];
+    char      source[64];
 } Token;
 
 typedef enum {
@@ -34,9 +35,17 @@ typedef struct {
 } HistoryEvent;
 
 typedef struct {
-    time_t  timestamp;
-    bool    notification_sent;
+    uint64_t id;
+    time_t   timestamp;
+    char     action_status[32];
 } AlarmRecord;
+
+typedef struct {
+    int      token_count;
+    uint64_t badge_reads;   /* monotonic, session total */
+    uint64_t authorized;
+    uint64_t alarms;
+} TokenStats;
 
 /**
  * Initialize the token manager (creates mutex, etc.).
@@ -58,6 +67,9 @@ bool token_consume(const char *source);
 /** Return the number of currently active (unexpired) tokens. */
 int token_count(void);
 
+/** Snapshot current token count plus monotonic session counters. */
+void token_get_stats(TokenStats *out);
+
 /** Remove expired tokens. Called by GLib timer every second. */
 void token_expire_tick(void);
 
@@ -66,8 +78,17 @@ int history_snapshot(HistoryEvent *out_events, int max_events,
                      AlarmRecord *out_alarms, int max_alarms,
                      int *out_alarm_count);
 
+/** Create an alarm history record and return its identifier. */
+uint64_t alarm_record_create(const char *action_status);
+
+/** Update an existing alarm history record. */
+void alarm_record_update(uint64_t alarm_id, const char *action_status);
+
 /** Clear all history. */
 void history_clear(void);
+
+/** Drop every in-flight token.  Used by admin reset paths. */
+void token_clear_all(void);
 
 /** Update the token expiration duration (called on config change). */
 void token_set_expiration(int seconds);

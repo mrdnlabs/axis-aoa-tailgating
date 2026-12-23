@@ -1,13 +1,14 @@
 {
-  "schemaVersion": "1.9.0",
+  "schemaVersion": "2.0.0",
   "acapPackageConf": {
     "setup": {
-      "appName": "antitailgate",
-      "friendlyName": "Anti-Tailgating",
+      "appName": "aoa_entryverify",
+      "friendlyName": "AOA Entry Verify",
       "vendor": "MRDN Labs",
-      "embeddedSdkVersion": "3.0",
+      "vendorId": "0000000000",
       "runMode": "respawn",
-      "version": "1.0.0",
+      "version": "1.2.0",
+      "compatibleOsVersions": [ { "max": "13" } ],
       "user": {
         "username": "sdk",
         "group": "sdk"
@@ -17,9 +18,14 @@
       "settingPage": "index.html",
       "reverseProxy": [
         {
-          "apiPath": "api",
-          "target": "http://localhost:8080",
+          "apiPath": "admin",
+          "target": "http://127.0.0.1:8080",
           "access": "admin"
+        },
+        {
+          "apiPath": "ingest",
+          "target": "http://127.0.0.1:8080",
+          "access": "operator"
         }
       ],
       "paramConfig": [
@@ -39,8 +45,23 @@
           "type": "String"
         },
         {
+          "name": "AlarmClearSeconds",
+          "default": "2",
+          "type": "Int"
+        },
+        {
           "name": "AlarmActionType",
           "default": "none",
+          "type": "String"
+        },
+        {
+          "name": "AlarmActionTlsMode",
+          "default": "verify",
+          "type": "String"
+        },
+        {
+          "name": "AlarmActionPin",
+          "default": "",
           "type": "String"
         },
         {
@@ -66,7 +87,7 @@
         {
           "name": "AlarmActionPass",
           "default": "",
-          "type": "String"
+          "type": "password:maxlen=127"
         },
         {
           "name": "AlarmActionUrl",
@@ -86,7 +107,7 @@
         {
           "name": "AlarmActionHeader",
           "default": "",
-          "type": "String"
+          "type": "password:maxlen=255"
         }
       ]
     }

@@ -1,628 +1,571 @@
 #include "web_server.h"
+#include "version.h"
 #include "token_manager.h"
 #include "alarm_handler.h"
+#include "event_publisher.h"
 #include "event_subscriber.h"
 #include "input_trigger.h"
-#include "config.h"
+#include "settings.h"
+#include "json_util.h"
+#include "validate.h"
 #include "civetweb.h"
 
+#include <glib.h>
+#include <stdbool.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
 #include <time.h>
 
-#define APP_VERSION "1.0.0"
+#define ADMIN_PROXY_PFX   "/local/aoa_entryverify/admin"
+#define INGEST_PROXY_PFX  "/local/aoa_entryverify/ingest"
+#define CSRF_HEADER_NAME  "X-Requested-With"
+#define CSRF_HEADER_VALUE "aoa_entryverify"
+#define MAX_BODY_BYTES    65536
 
 static struct mg_context *g_ctx = NULL;
 
-/* ------------------------------------------------------------------ */
-/* JSON helpers                                                        */
-/* ------------------------------------------------------------------ */
+static const char *http_reason(int code)
+{
+    switch (code) {
+        case 200: return "OK";
+        case 204: return "No Content";
+        case 400: return "Bad Request";
+        case 403: return "Forbidden";
+        case 405: return "Method Not Allowed";
+        case 411: return "Length Required";
+        case 413: return "Payload Too Large";
+        case 415: return "Unsupported Media Type";
+        case 500: return "Internal Server Error";
+        case 502: return "Bad Gateway";
+        default:  return (code >= 200 && code < 300) ? "OK" : "Error";
+    }
+}
 
-static void send_json(struct mg_connection *conn,
-                      int status_code, const char *json)
+static void send_json(struct mg_connection *conn, int code, const char *json)
 {
     mg_printf(conn,
-              "HTTP/1.1 %d OK\r\n"
+              "HTTP/1.1 %d %s\r\n"
               "Content-Type: application/json\r\n"
               "Content-Length: %d\r\n"
-              "Access-Control-Allow-Origin: *\r\n"
-              "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-              "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+              "Cache-Control: no-store, no-cache, must-revalidate, private\r\n"
+              "Pragma: no-cache\r\n"
+              "X-Content-Type-Options: nosniff\r\n"
+              "X-Frame-Options: DENY\r\n"
               "Connection: close\r\n"
               "\r\n",
-              status_code, (int)strlen(json));
+              code, http_reason(code), (int)strlen(json));
     mg_write(conn, json, strlen(json));
 }
 
-static void send_error(struct mg_connection *conn,
-                       int status_code, const char *message)
+static void send_error(struct mg_connection *conn, int code, const char *message)
 {
-    char buf[512];
-    snprintf(buf, sizeof(buf),
-             "{\"status\":\"error\",\"message\":\"%s\"}", message);
-    mg_printf(conn,
-              "HTTP/1.1 %d Error\r\n"
-              "Content-Type: application/json\r\n"
-              "Content-Length: %d\r\n"
-              "Access-Control-Allow-Origin: *\r\n"
-              "Connection: close\r\n"
-              "\r\n",
-              status_code, (int)strlen(buf));
-    mg_write(conn, buf, strlen(buf));
+    GString *b = g_string_new("{\"status\":\"error\",\"message\":\"");
+    json_escape_append(b, message ? message : "error");
+    g_string_append(b, "\"}");
+    send_json(conn, code, b->str);
+    g_string_free(b, TRUE);
 }
 
-/* Global begin_request callback: intercept OPTIONS preflight before URI dispatch */
+static void audit_log(struct mg_connection *conn, const char *action)
+{
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    const char *xff  = mg_get_header(conn, "X-Forwarded-For");
+    syslog(LOG_NOTICE, "aoa_entryverify: audit action=%s remote=%s xff=%s",
+           action,
+           (ri && ri->remote_addr[0]) ? ri->remote_addr : "?",
+           xff ? xff : "-");
+}
+
+/* Cross-site request check for every state-changing endpoint, the operator
+ * badge-read included: a page on another site must not be able to make a
+ * logged-in browser mint tokens (which would let a tailgater through) or
+ * change settings.  Modern browsers send Sec-Fetch-Site on every request;
+ * door controllers / VMS integrations send neither header and pass. */
+static bool reject_cross_site(struct mg_connection *conn)
+{
+    const char *sfs = mg_get_header(conn, "Sec-Fetch-Site");
+    if (sfs && strcmp(sfs, "same-origin") != 0 && strcmp(sfs, "none") != 0) {
+        syslog(LOG_WARNING, "aoa_entryverify: rejected cross-site request (Sec-Fetch-Site=%.32s)",
+               sfs);
+        send_error(conn, 403, "Cross-site request rejected");
+        return true;
+    }
+    /* Older browsers: Origin, when present, must match the host the proxy
+     * was addressed as. */
+    const char *origin = mg_get_header(conn, "Origin");
+    const char *fhost  = mg_get_header(conn, "X-Forwarded-Host");
+    if (!sfs && origin && fhost) {
+        const char *o = strstr(origin, "://");
+        o = o ? o + 3 : origin;
+        /* X-Forwarded-Host may be a comma list; the first entry is the client's. */
+        size_t fl = strcspn(fhost, ", ");
+        if (strlen(o) != fl || g_ascii_strncasecmp(o, fhost, fl) != 0) {
+            syslog(LOG_WARNING, "aoa_entryverify: rejected cross-origin request");
+            send_error(conn, 403, "Cross-origin request rejected");
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Reject a request whose decoded path differs from its cleaned path, i.e.
+ * one that used dot-segments, a backslash, or duplicate slashes to reach a
+ * handler Apache would not have authorized for this access level.  Apache
+ * authorizes on the raw proxy path; CivetWeb dispatches on the cleaned
+ * path; this makes the two agree.  (CivetWeb has already URL-decoded
+ * local_uri_raw by this point, so encoded forms like %2e%2e and %5c are
+ * caught once decoded.) */
 static int begin_request_callback(struct mg_connection *conn)
 {
     const struct mg_request_info *ri = mg_get_request_info(conn);
-    if (ri && strcmp(ri->request_method, "OPTIONS") == 0) {
-        mg_printf(conn,
-                  "HTTP/1.1 204 No Content\r\n"
-                  "Access-Control-Allow-Origin: *\r\n"
-                  "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                  "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-                  "Content-Length: 0\r\n"
-                  "Connection: close\r\n"
-                  "\r\n");
-        return 1; /* handled — do not pass to URI handlers */
+    if (!ri)
+        return 0;
+
+    if (strcmp(ri->request_method, "OPTIONS") == 0) {
+        /* No CORS allow-headers: cross-origin preflights fail by omission. */
+        mg_printf(conn, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n"
+                        "Connection: close\r\n\r\n");
+        return 1;
     }
-    return 0; /* not handled — pass through to URI handlers */
+
+    const char *raw = ri->local_uri_raw ? ri->local_uri_raw : "";
+    const char *clean = ri->local_uri ? ri->local_uri : "";
+    bool bad = (strcmp(raw, clean) != 0);
+    /* A backslash in the request target is never legitimate here and is the
+     * classic separator-confusion vector. */
+    if (ri->request_uri && strchr(ri->request_uri, '\\'))
+        bad = true;
+    if (bad) {
+        syslog(LOG_WARNING, "aoa_entryverify: rejected non-canonical path '%s'",
+               ri->request_uri ? ri->request_uri : "?");
+        send_error(conn, 400, "Bad request path");
+        return 1;
+    }
+    return 0;
 }
 
-/* Format an ISO-8601 timestamp from time_t */
-static void fmt_time(time_t t, char *out, size_t out_len)
+/* POST + application/json (+ optional CSRF header for admin). */
+static bool require_mutating_request(struct mg_connection *conn, bool require_xrw)
 {
-    struct tm tm_val;
-    gmtime_r(&t, &tm_val);
-    strftime(out, out_len, "%Y-%m-%dT%H:%M:%SZ", &tm_val);
-}
-
-/* Escape a string for JSON (minimal: backslash and double-quote) */
-static void json_escape(const char *in, char *out, size_t out_len)
-{
-    size_t j = 0;
-    for (size_t i = 0; in[i] && j + 2 < out_len; i++) {
-        if (in[i] == '"' || in[i] == '\\') {
-            if (j + 3 < out_len)
-                out[j++] = '\\';
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    if (!ri) { send_error(conn, 400, "Bad request"); return false; }
+    if (strcmp(ri->request_method, "POST") != 0) {
+        send_error(conn, 405, "Method not allowed; POST required");
+        return false;
+    }
+    if (reject_cross_site(conn))
+        return false;
+    const char *ct = mg_get_header(conn, "Content-Type");
+    if (!ct || strncasecmp(ct, "application/json", 16) != 0) {
+        send_error(conn, 415, "Unsupported Media Type; application/json required");
+        return false;
+    }
+    if (require_xrw) {
+        const char *xrw = mg_get_header(conn, CSRF_HEADER_NAME);
+        if (!xrw || strcmp(xrw, CSRF_HEADER_VALUE) != 0) {
+            send_error(conn, 403, "Missing or invalid " CSRF_HEADER_NAME " header");
+            return false;
         }
-        out[j++] = in[i];
     }
-    out[j] = '\0';
+    return true;
 }
 
-/* ------------------------------------------------------------------ */
-/* GET query parameter extraction                                      */
-/* ------------------------------------------------------------------ */
+typedef enum {
+    BODY_OK, BODY_NONE, BODY_TOO_LARGE, BODY_LEN_REQUIRED, BODY_READ_ERROR
+} BodyStatus;
 
-static void get_query_param(struct mg_connection *conn,
-                             const char *name,
-                             char *out, size_t out_len)
+/* Read the request body into *out (NUL-terminated, caller frees).  Returns
+ * a status so handlers can distinguish empty / too-large / chunked. */
+static BodyStatus read_body(struct mg_connection *conn, char **out, size_t *out_len)
 {
     const struct mg_request_info *ri = mg_get_request_info(conn);
-    out[0] = '\0';
-    if (!ri || !ri->query_string)
-        return;
-    mg_get_var(ri->query_string, strlen(ri->query_string),
-               name, out, (int)out_len);
-}
+    *out = NULL;
+    *out_len = 0;
+    if (!ri)
+        return BODY_READ_ERROR;
+    if (ri->content_length == 0)
+        return BODY_NONE;
+    if (ri->content_length > MAX_BODY_BYTES)
+        return BODY_TOO_LARGE;
 
-/* Read the request body into a malloc'd buffer. Caller must free(). */
-static char *read_body(struct mg_connection *conn)
-{
-    const struct mg_request_info *ri = mg_get_request_info(conn);
-    long long clen = 0;
-    if (ri->content_length > 0)
-        clen = ri->content_length;
-    if (clen <= 0 || clen > 65536)
-        return NULL;
-    char *buf = malloc((size_t)clen + 1);
+    /* Read the (de-chunked) body up to the cap.  content_length may be -1
+     * for a chunked or length-less request; mg_read still returns the
+     * decoded bytes, so we grow until EOF rather than trusting the header. */
+    size_t cap = (ri->content_length > 0) ? (size_t)ri->content_length : 4096;
+    size_t got = 0;
+    char *buf = malloc(cap + 1);
     if (!buf)
-        return NULL;
-    int n = mg_read(conn, buf, (size_t)clen);
-    if (n < 0) {
-        free(buf);
-        return NULL;
+        return BODY_READ_ERROR;
+    for (;;) {
+        if (got == cap) {
+            if (cap >= MAX_BODY_BYTES) {
+                /* Exactly at the cap is fine; one more byte is not. */
+                char probe;
+                int m = mg_read(conn, &probe, 1);
+                if (m == 0) break;
+                explicit_bzero(buf, got);
+                free(buf);
+                return m < 0 ? BODY_READ_ERROR : BODY_TOO_LARGE;
+            }
+            cap = cap * 2 > MAX_BODY_BYTES ? MAX_BODY_BYTES : cap * 2;
+            char *nb = realloc(buf, cap + 1);
+            if (!nb) { free(buf); return BODY_READ_ERROR; }
+            buf = nb;
+        }
+        int n = mg_read(conn, buf + got, cap - got);
+        if (n < 0) { free(buf); return BODY_READ_ERROR; }
+        if (n == 0) break;
+        got += (size_t)n;
     }
-    buf[n] = '\0';
-    return buf;
+    if (got == 0) { free(buf); return BODY_NONE; }
+    buf[got] = '\0';
+    *out = buf;
+    *out_len = got;
+    return BODY_OK;
 }
 
-/* ------------------------------------------------------------------ */
-/* Minimal JSON parser: extract string/int field from a flat JSON obj  */
-/* ------------------------------------------------------------------ */
-
-static bool json_get_string(const char *json,
-                             const char *key,
-                             char *out, size_t out_len)
+static bool send_body_error(struct mg_connection *conn, BodyStatus st)
 {
-    /* Looks for "key":"value" */
-    char search[128];
-    snprintf(search, sizeof(search), "\"%s\":", key);
-    const char *p = strstr(json, search);
-    if (!p)
-        return false;
-    p += strlen(search);
-    while (*p == ' ') p++;
-    if (*p != '"')
-        return false;
-    p++;
-    size_t i = 0;
-    while (*p && *p != '"' && i + 1 < out_len)
-        out[i++] = *p++;
-    out[i] = '\0';
-    return true;
-}
-
-static bool json_get_int(const char *json, const char *key, int *out)
-{
-    char search[128];
-    snprintf(search, sizeof(search), "\"%s\":", key);
-    const char *p = strstr(json, search);
-    if (!p)
-        return false;
-    p += strlen(search);
-    while (*p == ' ') p++;
-    if (*p < '0' || *p > '9')
-        return false;
-    *out = atoi(p);
-    return true;
+    switch (st) {
+        case BODY_TOO_LARGE:    send_error(conn, 413, "Request body too large"); return true;
+        case BODY_LEN_REQUIRED: send_error(conn, 411, "Length required (chunked not supported)"); return true;
+        case BODY_READ_ERROR:   send_error(conn, 400, "Could not read request body"); return true;
+        default: return false;
+    }
 }
 
 /* ------------------------------------------------------------------ */
-/* Handler: /badge-read                                                */
+/* Handlers                                                            */
 /* ------------------------------------------------------------------ */
 
 static int handler_badge_read(struct mg_connection *conn, void *cbdata)
 {
     (void)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    if (!ri || strcmp(ri->request_method, "POST") != 0) {
+        send_error(conn, 405, "Method not allowed; POST required");
+        return 405;
+    }
+    if (reject_cross_site(conn))
+        return 403;
 
-    /* Defaults: query string badge_id, source "http" */
     char badge_id[64] = "";
     char source[64]   = "http";
-    get_query_param(conn, "badge_id", badge_id, sizeof(badge_id));
+    char err[256]     = "";
 
-    /* Try to parse JSON body for door controller events.
-     * Expected: {"door":"Front Door","card":"12345"}
-     * Falls back to query-string / defaults if body is absent or unparseable. */
-    char *body = read_body(conn);
-    if (body) {
-        char door[64] = "";
-        char card[64] = "";
-        json_get_string(body, "door", door, sizeof(door));
-        json_get_string(body, "card", card, sizeof(card));
-        if (door[0])
-            strncpy(source,   door, sizeof(source)   - 1);
-        if (card[0])
-            strncpy(badge_id, card, sizeof(badge_id) - 1);
+    char *body = NULL;
+    size_t blen = 0;
+    BodyStatus st = read_body(conn, &body, &blen);
+    if (send_body_error(conn, st))
+        return 400;
+
+    if (st == BODY_OK) {
+        /* A body must be JSON; a bodyless trigger is fine without a type. */
+        const char *ct = mg_get_header(conn, "Content-Type");
+        if (!ct || strncasecmp(ct, "application/json", 16) != 0) {
+            free(body);
+            send_error(conn, 415, "Unsupported Media Type; application/json required");
+            return 415;
+        }
+        JsonObject *o = json_object_parse(body, blen, err, sizeof err);
         free(body);
+        if (!o) { send_error(conn, 400, err); return 400; }
+
+        const char *allowed[] = { "door", "card", "badge_id", NULL };
+        if (!json_object_only_keys(o, allowed, err, sizeof err)) {
+            json_object_free(o);
+            send_error(conn, 400, err);
+            return 400;
+        }
+        /* door/card land in syslog and the history: no control characters
+         * (CR/LF log forging, terminal escapes) and no silent truncation
+         * (which could split a UTF-8 sequence).  Reserved source names
+         * would let a caller impersonate the camera's own triggers. */
+        const char *v = NULL;
+        int r = json_get_scalar_str(o, "door", &v, err, sizeof err);
+        if (r < 0 || (r == 1 && !validate_text(v, sizeof source - 1, "door", err, sizeof err))) {
+            json_object_free(o); send_error(conn, 400, err); return 400;
+        }
+        if (r == 1 && (!g_ascii_strcasecmp(v, "aoa") || !g_ascii_strncasecmp(v, "IO Port", 7))) {
+            json_object_free(o); send_error(conn, 400, "Field 'door' uses a reserved name");
+            return 400;
+        }
+        if (r == 1 && v[0]) g_strlcpy(source, v, sizeof source);
+
+        /* Accept "card" or legacy "badge_id". */
+        const char *ck = "card";
+        r = json_get_scalar_str(o, ck, &v, err, sizeof err);
+        if (r == 0) { ck = "badge_id"; r = json_get_scalar_str(o, ck, &v, err, sizeof err); }
+        if (r < 0 || (r == 1 && !validate_text(v, sizeof badge_id - 1, ck, err, sizeof err))) {
+            json_object_free(o); send_error(conn, 400, err); return 400;
+        }
+        if (r == 1 && v[0]) g_strlcpy(badge_id, v, sizeof badge_id);
+        json_object_free(o);
     }
 
     if (!badge_id[0])
-        strncpy(badge_id, "unknown", sizeof(badge_id) - 1);
+        g_strlcpy(badge_id, "unknown", sizeof badge_id);
 
     int count = token_add(badge_id, source);
 
-    char resp[256];
-    char safe_badge[128], safe_source[128];
-    json_escape(badge_id, safe_badge,  sizeof(safe_badge));
-    json_escape(source,   safe_source, sizeof(safe_source));
-    snprintf(resp, sizeof(resp),
-             "{\"status\":\"ok\",\"message\":\"Token created\","
-             "\"token_count\":%d,\"badge_id\":\"%s\",\"source\":\"%s\"}",
-             count, safe_badge, safe_source);
-    send_json(conn, 200, resp);
+    GString *b = g_string_new("{\"status\":\"ok\",\"message\":\"Token created\",\"token_count\":");
+    g_string_append_printf(b, "%d,\"badge_id\":\"", count);
+    json_escape_append(b, badge_id);
+    g_string_append(b, "\",\"source\":\"");
+    json_escape_append(b, source);
+    g_string_append(b, "\"}");
+    send_json(conn, 200, b->str);
+    g_string_free(b, TRUE);
     return 200;
 }
-
-/* ------------------------------------------------------------------ */
-/* Handler: /threshold-crossing                                        */
-/* ------------------------------------------------------------------ */
 
 static int handler_threshold_crossing(struct mg_connection *conn, void *cbdata)
 {
     (void)cbdata;
+    if (!require_mutating_request(conn, true))
+        return 400;
+    audit_log(conn, "threshold-crossing");
 
     bool authorized = token_consume("http");
-
     if (!authorized)
         alarm_handler_notify(false);
 
-    int remaining = token_count();
-    char resp[256];
-    snprintf(resp, sizeof(resp),
-             "{\"status\":\"ok\",\"outcome\":\"%s\",\"tokens_remaining\":%d}",
-             authorized ? "authorized" : "alarm",
-             remaining);
-    send_json(conn, 200, resp);
+    GString *b = g_string_new(NULL);
+    g_string_append_printf(b,
+        "{\"status\":\"ok\",\"outcome\":\"%s\",\"tokens_remaining\":%d}",
+        authorized ? "authorized" : "alarm", token_count());
+    send_json(conn, 200, b->str);
+    g_string_free(b, TRUE);
     return 200;
 }
-
-/* ------------------------------------------------------------------ */
-/* Handler: /status                                                    */
-/* ------------------------------------------------------------------ */
 
 static int handler_status(struct mg_connection *conn, void *cbdata)
 {
     (void)cbdata;
-
     HistoryEvent events[MAX_HISTORY];
     AlarmRecord  alarms[MAX_HISTORY];
     int alarm_count = 0;
+    int ev_count = history_snapshot(events, MAX_HISTORY, alarms, MAX_HISTORY, &alarm_count);
+    TokenStats stats;
+    token_get_stats(&stats);
 
-    int ev_count = history_snapshot(events, MAX_HISTORY,
-                                    alarms, MAX_HISTORY, &alarm_count);
-    int tc = token_count();
+    bool aoa_sub = false;
+    gint64 aoa_last = 0;
+    event_subscriber_health(&aoa_sub, &aoa_last);
+    int io_port = -2;
+    input_trigger_health(&io_port);
 
-    /* Build JSON response */
-    char *buf = malloc(65536);
-    if (!buf) {
-        send_error(conn, 500, "Out of memory");
-        return 500;
-    }
-
-    int pos = 0;
-    pos += snprintf(buf + pos, 65536 - pos,
-                    "{\"token_count\":%d,\"events\":[", tc);
+    GString *buf = g_string_new(NULL);
+    g_string_append_printf(buf,
+        "{\"token_count\":%d,"
+        "\"stats\":{\"badge_reads\":%" G_GUINT64_FORMAT
+        ",\"authorized\":%" G_GUINT64_FORMAT
+        ",\"alarms\":%" G_GUINT64_FORMAT "},"
+        "\"health\":{\"aoa_subscribed\":%s,\"aoa_last_event\":%" G_GINT64_FORMAT
+        ",\"io_port\":%d,\"alarm_event_declared\":%s},\"events\":[",
+        stats.token_count, stats.badge_reads, stats.authorized, stats.alarms,
+        aoa_sub ? "true" : "false", aoa_last, io_port,
+        event_publisher_ready() ? "true" : "false");
 
     for (int i = 0; i < ev_count; i++) {
         char ts[32];
-        fmt_time(events[i].timestamp, ts, sizeof(ts));
-
         const char *type_str =
             events[i].type == EVENT_BADGE_READ ? "badge_read" : "line_crossing";
-        const char *outcome_str;
+        const char *oc;
         switch (events[i].outcome) {
-            case OUTCOME_TOKEN_CREATED: outcome_str = "token_created"; break;
-            case OUTCOME_AUTHORIZED:    outcome_str = "authorized";    break;
-            case OUTCOME_ALARM:         outcome_str = "alarm";         break;
-            default:                    outcome_str = "expired";       break;
+            case OUTCOME_TOKEN_CREATED: oc = "token_created"; break;
+            case OUTCOME_AUTHORIZED:    oc = "authorized";    break;
+            case OUTCOME_ALARM:         oc = "alarm";         break;
+            case OUTCOME_EXPIRED:       oc = "expired";       break;
+            default:                    oc = "unknown";       break;
         }
+        struct tm tm_val;
+        gmtime_r(&events[i].timestamp, &tm_val);
+        strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", &tm_val);
 
-        char safe_badge[128], safe_source[32];
-        json_escape(events[i].badge_id, safe_badge, sizeof(safe_badge));
-        json_escape(events[i].source,   safe_source, sizeof(safe_source));
-
-        pos += snprintf(buf + pos, 65536 - pos,
-                        "%s{\"timestamp\":\"%s\",\"type\":\"%s\","
-                        "\"source\":\"%s\",\"outcome\":\"%s\","
-                        "\"badge_id\":\"%s\"}",
-                        i > 0 ? "," : "",
-                        ts, type_str, safe_source, outcome_str, safe_badge);
+        g_string_append_printf(buf, "%s{\"timestamp\":\"%s\",\"type\":\"%s\",\"source\":\"",
+                               i ? "," : "", ts, type_str);
+        json_escape_append(buf, events[i].source);
+        g_string_append(buf, "\",\"outcome\":\"");
+        g_string_append(buf, oc);
+        g_string_append(buf, "\",\"badge_id\":\"");
+        json_escape_append(buf, events[i].badge_id);
+        g_string_append(buf, "\"}");
     }
-
-    pos += snprintf(buf + pos, 65536 - pos, "],\"alarms\":[");
-
+    g_string_append(buf, "],\"alarms\":[");
     for (int i = 0; i < alarm_count; i++) {
         char ts[32];
-        fmt_time(alarms[i].timestamp, ts, sizeof(ts));
-        pos += snprintf(buf + pos, 65536 - pos,
-                        "%s{\"timestamp\":\"%s\",\"notification_sent\":%s}",
-                        i > 0 ? "," : "",
-                        ts,
-                        alarms[i].notification_sent ? "true" : "false");
+        struct tm tm_val;
+        gmtime_r(&alarms[i].timestamp, &tm_val);
+        strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", &tm_val);
+        g_string_append_printf(buf, "%s{\"timestamp\":\"%s\",\"action_status\":\"", i ? "," : "", ts);
+        json_escape_append(buf, alarms[i].action_status);
+        g_string_append(buf, "\"}");
     }
-
-    pos += snprintf(buf + pos, 65536 - pos, "]}");
-
-    send_json(conn, 200, buf);
-    free(buf);
+    g_string_append(buf, "]}");
+    send_json(conn, 200, buf->str);
+    g_string_free(buf, TRUE);
     return 200;
 }
 
-/* ------------------------------------------------------------------ */
-/* Handler: /config GET                                                */
-/* ------------------------------------------------------------------ */
-
-static int handler_config_get(struct mg_connection *conn, void *cbdata)
+static int handler_config_get(struct mg_connection *conn)
 {
-    (void)cbdata;
-
-    char *ttl = config_get_string("TokenExpirationSeconds", "7");
-    char *aoa = config_get_string("AoaScenarioId", "1");
-    char *iop = config_get_string("InputTriggerPort", "none");
-
-    char *aa_type     = config_get_string("AlarmActionType",     "none");
-    char *aa_host     = config_get_string("AlarmActionHost",     "");
-    char *aa_port     = config_get_string("AlarmActionPort",     "1");
-    char *aa_duration = config_get_string("AlarmActionDuration", "5");
-    char *aa_user     = config_get_string("AlarmActionUser",     "");
-    char *aa_pass     = config_get_string("AlarmActionPass",     "");
-    char *aa_url      = config_get_string("AlarmActionUrl",      "");
-    char *aa_method   = config_get_string("AlarmActionMethod",   "GET");
-    char *aa_payload  = config_get_string("AlarmActionPayload",  "");
-    char *aa_header   = config_get_string("AlarmActionHeader",   "");
-
-    char safe_aoa[128], safe_iop[32];
-    json_escape(aoa, safe_aoa, sizeof(safe_aoa));
-    json_escape(iop, safe_iop, sizeof(safe_iop));
-
-    char s_type[64], s_host[128], s_port[16], s_dur[16];
-    char s_user[128], s_pass[128], s_url[512], s_method[16];
-    char s_payload[512], s_header[256];
-    json_escape(aa_type,     s_type,    sizeof(s_type));
-    json_escape(aa_host,     s_host,    sizeof(s_host));
-    json_escape(aa_port,     s_port,    sizeof(s_port));
-    json_escape(aa_duration, s_dur,     sizeof(s_dur));
-    json_escape(aa_user,     s_user,    sizeof(s_user));
-    json_escape(aa_pass,     s_pass,    sizeof(s_pass));
-    json_escape(aa_url,      s_url,     sizeof(s_url));
-    json_escape(aa_method,   s_method,  sizeof(s_method));
-    json_escape(aa_payload,  s_payload, sizeof(s_payload));
-    json_escape(aa_header,   s_header,  sizeof(s_header));
-
-    char resp[4096];
-    snprintf(resp, sizeof(resp),
-             "{\"TokenExpirationSeconds\":%s,"
-             "\"AoaScenarioId\":\"%s\","
-             "\"InputTriggerPort\":\"%s\","
-             "\"AlarmActionType\":\"%s\","
-             "\"AlarmActionHost\":\"%s\","
-             "\"AlarmActionPort\":\"%s\","
-             "\"AlarmActionDuration\":\"%s\","
-             "\"AlarmActionUser\":\"%s\","
-             "\"AlarmActionPass\":\"%s\","
-             "\"AlarmActionUrl\":\"%s\","
-             "\"AlarmActionMethod\":\"%s\","
-             "\"AlarmActionPayload\":\"%s\","
-             "\"AlarmActionHeader\":\"%s\"}",
-             ttl, safe_aoa, safe_iop,
-             s_type, s_host, s_port, s_dur,
-             s_user, s_pass, s_url, s_method,
-             s_payload, s_header);
-
-    free(ttl); free(aoa); free(iop);
-    free(aa_type); free(aa_host); free(aa_port); free(aa_duration);
-    free(aa_user); free(aa_pass); free(aa_url); free(aa_method);
-    free(aa_payload); free(aa_header);
-
-    send_json(conn, 200, resp);
+    GString *b = g_string_new(NULL);
+    settings_to_json(b);
+    send_json(conn, 200, b->str);
+    g_string_free(b, TRUE);
     return 200;
 }
 
-/* ------------------------------------------------------------------ */
-/* Handler: /config POST                                               */
-/* ------------------------------------------------------------------ */
-
-static int handler_config_post(struct mg_connection *conn, void *cbdata)
+static int handler_config_post(struct mg_connection *conn)
 {
-    (void)cbdata;
-
-    char *body = read_body(conn);
-    if (!body) {
-        send_error(conn, 400, "Missing or oversized request body");
+    if (!require_mutating_request(conn, true))
         return 400;
-    }
 
-    /* Collect which keys were updated */
-    char updated[512] = "";
-    int  updated_count = 0;
+    char *body = NULL;
+    size_t blen = 0;
+    BodyStatus st = read_body(conn, &body, &blen);
+    if (send_body_error(conn, st))
+        return 400;
+    if (st == BODY_NONE) { send_error(conn, 400, "Empty request body"); return 400; }
 
-#define TRY_STR(field) do { \
-    char val[256]; \
-    if (json_get_string(body, field, val, sizeof(val))) { \
-        config_set(field, val); \
-        if (updated_count > 0) strncat(updated, ",", sizeof(updated) - strlen(updated) - 1); \
-        strncat(updated, "\"" field "\"", sizeof(updated) - strlen(updated) - 1); \
-        updated_count++; \
-    } \
-} while (0)
-
-#define TRY_INT(field) do { \
-    int val; \
-    if (json_get_int(body, field, &val)) { \
-        char sval[32]; \
-        snprintf(sval, sizeof(sval), "%d", val); \
-        config_set(field, sval); \
-        if (updated_count > 0) strncat(updated, ",", sizeof(updated) - strlen(updated) - 1); \
-        strncat(updated, "\"" field "\"", sizeof(updated) - strlen(updated) - 1); \
-        updated_count++; \
-        if (strcmp(field, "TokenExpirationSeconds") == 0) \
-            token_set_expiration(val); \
-    } \
-} while (0)
-
-    TRY_INT("TokenExpirationSeconds");
-
-    /* AoaScenarioId is a string — store and resubscribe without restart */
-    {
-        char val[256];
-        if (json_get_string(body, "AoaScenarioId", val, sizeof(val))) {
-            config_set("AoaScenarioId", val);
-            event_subscriber_resubscribe(val);
-            if (updated_count > 0)
-                strncat(updated, ",", sizeof(updated) - strlen(updated) - 1);
-            strncat(updated, "\"AoaScenarioId\"",
-                    sizeof(updated) - strlen(updated) - 1);
-            updated_count++;
-        }
-    }
-
-    /* InputTriggerPort — resubscribe live */
-    {
-        char val[32];
-        if (json_get_string(body, "InputTriggerPort", val, sizeof(val))) {
-            config_set("InputTriggerPort", val);
-            input_trigger_resubscribe(val);
-            if (updated_count > 0)
-                strncat(updated, ",", sizeof(updated) - strlen(updated) - 1);
-            strncat(updated, "\"InputTriggerPort\"",
-                    sizeof(updated) - strlen(updated) - 1);
-            updated_count++;
-        }
-    }
-
-    /* Alarm action params */
-    TRY_STR("AlarmActionType");
-    TRY_STR("AlarmActionHost");
-    TRY_STR("AlarmActionPort");
-    TRY_STR("AlarmActionDuration");
-    TRY_STR("AlarmActionUser");
-    TRY_STR("AlarmActionPass");
-    TRY_STR("AlarmActionUrl");
-    TRY_STR("AlarmActionMethod");
-    TRY_STR("AlarmActionPayload");
-    TRY_STR("AlarmActionHeader");
-
-#undef TRY_STR
-#undef TRY_INT
-
+    char err[256] = "";
+    JsonObject *o = json_object_parse(body, blen, err, sizeof err);
+    /* The raw body may hold AlarmActionPass / the header in cleartext. */
+    explicit_bzero(body, blen);
     free(body);
+    if (!o) { send_error(conn, 400, err); return 400; }
 
-    char resp[640];
-    snprintf(resp, sizeof(resp),
-             "{\"status\":\"ok\",\"updated\":[%s]}", updated);
-    send_json(conn, 200, resp);
+    GString *updated = g_string_new(NULL);
+    int code = settings_apply(o, updated, err, sizeof err);
+    json_object_free(o);
+    audit_log(conn, code == 200 ? "config-post ok" : "config-post rejected");
+
+    if (code != 200) {
+        g_string_free(updated, TRUE);
+        send_error(conn, code, err);
+        return code;
+    }
+    GString *resp = g_string_new("{\"status\":\"ok\",\"updated\":[");
+    g_string_append(resp, updated->str);
+    g_string_append(resp, "]}");
+    send_json(conn, 200, resp->str);
+    g_string_free(resp, TRUE);
+    g_string_free(updated, TRUE);
     return 200;
 }
-
-/* ------------------------------------------------------------------ */
-/* Handler: /config (dispatch GET/POST)                               */
-/* ------------------------------------------------------------------ */
 
 static int handler_config(struct mg_connection *conn, void *cbdata)
 {
+    (void)cbdata;
     const struct mg_request_info *ri = mg_get_request_info(conn);
-    if (!ri)
-        return 400;
-
+    if (!ri) return 400;
     if (strcmp(ri->request_method, "GET") == 0)
-        return handler_config_get(conn, cbdata);
+        return handler_config_get(conn);
     if (strcmp(ri->request_method, "POST") == 0)
-        return handler_config_post(conn, cbdata);
-
+        return handler_config_post(conn);
     send_error(conn, 405, "Method not allowed");
     return 405;
 }
 
-/* ------------------------------------------------------------------ */
-/* Handler: /test                                                      */
-/* ------------------------------------------------------------------ */
-
 static int handler_test(struct mg_connection *conn, void *cbdata)
 {
     (void)cbdata;
-    const char *resp =
-        "{\"status\":\"ok\",\"app\":\"antitailgate\",\"version\":\"" APP_VERSION "\"}";
-    send_json(conn, 200, resp);
+    send_json(conn, 200,
+              "{\"status\":\"ok\",\"app\":\"aoa_entryverify\",\"version\":\"" APP_VERSION "\"}");
     return 200;
 }
-
-/* ------------------------------------------------------------------ */
-/* Handler: /clear-history                                             */
-/* ------------------------------------------------------------------ */
 
 static int handler_clear_history(struct mg_connection *conn, void *cbdata)
 {
     (void)cbdata;
+    if (!require_mutating_request(conn, true))
+        return 400;
+    audit_log(conn, "clear-history");
     history_clear();
-    const char *resp = "{\"status\":\"ok\",\"message\":\"History cleared\"}";
-    send_json(conn, 200, resp);
+    token_clear_all();
+    event_publisher_send_alarm(false);
+    send_json(conn, 200, "{\"status\":\"ok\",\"message\":\"History and tokens cleared\"}");
     return 200;
 }
-
-/* ------------------------------------------------------------------ */
-/* Handler: /reset-defaults                                            */
-/* ------------------------------------------------------------------ */
 
 static int handler_reset_defaults(struct mg_connection *conn, void *cbdata)
 {
     (void)cbdata;
-    config_set("TokenExpirationSeconds", "7");
-    config_set("AoaScenarioId",          "1");
-    config_set("InputTriggerPort",       "none");
-    config_set("AlarmActionType",        "none");
-    config_set("AlarmActionHost",        "");
-    config_set("AlarmActionPort",        "1");
-    config_set("AlarmActionDuration",    "5");
-    config_set("AlarmActionUser",        "");
-    config_set("AlarmActionPass",        "");
-    config_set("AlarmActionUrl",         "");
-    config_set("AlarmActionMethod",      "GET");
-    config_set("AlarmActionPayload",     "");
-    config_set("AlarmActionHeader",      "");
-    token_set_expiration(7);
-    event_subscriber_resubscribe("1");
-    input_trigger_resubscribe("none");
-
-    const char *resp = "{\"status\":\"ok\",\"message\":\"Reset to defaults\"}";
-    send_json(conn, 200, resp);
+    if (!require_mutating_request(conn, true))
+        return 400;
+    audit_log(conn, "reset-defaults");
+    bool saved = settings_reset_defaults();
+    token_clear_all();
+    history_clear();
+    event_publisher_send_alarm(false);
+    if (!saved) {
+        send_error(conn, 500, "Some defaults could not be saved; see the device log");
+        return 500;
+    }
+    send_json(conn, 200, "{\"status\":\"ok\",\"message\":\"Reset to defaults\"}");
     return 200;
 }
-
-/* ------------------------------------------------------------------ */
-/* Handler: /test-alarm-action                                         */
-/* ------------------------------------------------------------------ */
 
 static int handler_test_alarm_action(struct mg_connection *conn, void *cbdata)
 {
     (void)cbdata;
-
-    char *type = config_get_string("AlarmActionType", "none");
-    if (!type || strcmp(type, "none") == 0) {
-        free(type);
-        send_error(conn, 400, "No alarm action configured");
+    if (!require_mutating_request(conn, true))
         return 400;
-    }
-    free(type);
+    audit_log(conn, "test-alarm-action");
 
-    alarm_handler_notify(true);
+    char status[160] = "";
+    bool ok = alarm_handler_test(status, sizeof status);
 
-    const char *resp = "{\"status\":\"ok\",\"message\":\"Alarm action test fired\"}";
-    send_json(conn, 200, resp);
-    return 200;
+    GString *b = g_string_new(NULL);
+    g_string_append_printf(b, "{\"status\":\"%s\",\"result\":\"", ok ? "ok" : "error");
+    json_escape_append(b, status);
+    g_string_append(b, "\"}");
+    send_json(conn, ok ? 200 : 502, b->str);
+    g_string_free(b, TRUE);
+    return ok ? 200 : 502;
 }
 
-/* ------------------------------------------------------------------ */
-/* Public API                                                          */
-/* ------------------------------------------------------------------ */
+static void register_handler(const char *path, mg_request_handler h)
+{
+    mg_set_request_handler(g_ctx, path, h, NULL);
+}
 
 bool web_server_init(int port)
 {
-    char port_str[16];
-    snprintf(port_str, sizeof(port_str), "%d", port);
-
+    (void)port;
     const char *options[] = {
-        "listening_ports",    port_str,
-        "num_threads",        "10",
-        "request_timeout_ms", "10000",
+        "listening_ports",       "127.0.0.1:8080",
+        "num_threads",           "30",
+        "request_timeout_ms",    "3000",
+        "keep_alive_timeout_ms", "200",
+        "tcp_nodelay",           "1",
         NULL
     };
-
     struct mg_callbacks callbacks;
-    memset(&callbacks, 0, sizeof(callbacks));
+    memset(&callbacks, 0, sizeof callbacks);
     callbacks.begin_request = begin_request_callback;
 
     g_ctx = mg_start(&callbacks, NULL, options);
     if (!g_ctx) {
-        syslog(LOG_ERR, "antitailgate: CivetWeb failed to start on port %d", port);
+        syslog(LOG_ERR, "aoa_entryverify: CivetWeb failed to start on 127.0.0.1:8080");
         return false;
     }
 
-    /* Register handlers at root paths (direct port 8080 access) */
-    mg_set_request_handler(g_ctx, "/badge-read",         handler_badge_read,         NULL);
-    mg_set_request_handler(g_ctx, "/threshold-crossing", handler_threshold_crossing, NULL);
-    mg_set_request_handler(g_ctx, "/status",             handler_status,             NULL);
-    mg_set_request_handler(g_ctx, "/config",             handler_config,             NULL);
-    mg_set_request_handler(g_ctx, "/test$",              handler_test,               NULL);
-    mg_set_request_handler(g_ctx, "/clear-history",      handler_clear_history,      NULL);
-    mg_set_request_handler(g_ctx, "/reset-defaults",       handler_reset_defaults,      NULL);
-    mg_set_request_handler(g_ctx, "/test-alarm-action",  handler_test_alarm_action,   NULL);
+    /* Only the proxy-prefixed paths are registered; the Axis reverse proxy
+     * targets exactly these, and begin_request_callback rejects any path
+     * that normalized to a different shape. */
+    register_handler(INGEST_PROXY_PFX "/badge-read",         handler_badge_read);
+    register_handler(ADMIN_PROXY_PFX  "/test",               handler_test);
+    register_handler(ADMIN_PROXY_PFX  "/status",             handler_status);
+    register_handler(ADMIN_PROXY_PFX  "/config",             handler_config);
+    register_handler(ADMIN_PROXY_PFX  "/threshold-crossing", handler_threshold_crossing);
+    register_handler(ADMIN_PROXY_PFX  "/clear-history",      handler_clear_history);
+    register_handler(ADMIN_PROXY_PFX  "/reset-defaults",     handler_reset_defaults);
+    register_handler(ADMIN_PROXY_PFX  "/test-alarm-action",  handler_test_alarm_action);
 
-    /* Register at full proxy path (Apache forwards /local/<appName>/api/... unchanged) */
-    #define PROXY_PFX "/local/antitailgate/api"
-    mg_set_request_handler(g_ctx, PROXY_PFX "/badge-read",         handler_badge_read,         NULL);
-    mg_set_request_handler(g_ctx, PROXY_PFX "/threshold-crossing", handler_threshold_crossing, NULL);
-    mg_set_request_handler(g_ctx, PROXY_PFX "/status",             handler_status,             NULL);
-    mg_set_request_handler(g_ctx, PROXY_PFX "/config",             handler_config,             NULL);
-    mg_set_request_handler(g_ctx, PROXY_PFX "/test$",              handler_test,               NULL);
-    mg_set_request_handler(g_ctx, PROXY_PFX "/clear-history",      handler_clear_history,      NULL);
-    mg_set_request_handler(g_ctx, PROXY_PFX "/reset-defaults",     handler_reset_defaults,     NULL);
-    mg_set_request_handler(g_ctx, PROXY_PFX "/test-alarm-action",  handler_test_alarm_action,  NULL);
-
-    syslog(LOG_INFO, "antitailgate: CivetWeb started on %s", port_str);
+    syslog(LOG_INFO, "aoa_entryverify: CivetWeb started on 127.0.0.1:8080");
     return true;
 }
 

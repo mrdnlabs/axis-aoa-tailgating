@@ -1,5 +1,8 @@
-app/*.eap
-app/*.o
+*.eap
+*.o
+*.log
 .env.devices
+.env.signing
 .git
 docs
+app/test

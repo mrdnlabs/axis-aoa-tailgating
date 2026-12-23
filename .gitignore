@@ -1,8 +1,16 @@
 # Device credentials
 .env.devices
 
+# Signing identity (vendor e-mail and ID); see README "Sign"
+.env.signing
+
 # Build artifacts
 *.eap
+*.o
+build/
+
+# Build logs
+*.log
 
 # CivetWeb vendored sources (downloaded by build.sh)
 app/civetweb.c

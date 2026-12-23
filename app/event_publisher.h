@@ -2,6 +2,9 @@
 
 #include <stdbool.h>
 
+/** True once the TailgatingAlarm event is declared (thread-safe). */
+bool event_publisher_ready(void);
+
 /**
  * Declare the tailgating alarm event with the Axis event system.
  * Must be called from the GLib main loop thread before any send.
@@ -17,7 +20,5 @@ bool event_publisher_init(void);
  */
 void event_publisher_send_alarm(bool active);
 
-/**
- * Clean up the event publisher.
- */
-void event_publisher_cleanup(void);
+/** At exit: clear a still-raised alarm.  Main loop thread only. */
+void event_publisher_shutdown(void);
