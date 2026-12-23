@@ -15,4 +15,14 @@ WORKDIR /opt/app
 RUN find . -type f -exec chmod 644 {} + && \
     find . -type d -exec chmod 755 {} +
 
+# Signing identity from build.sh (.env.signing); empty = keep the placeholders.
+ARG SIGN_VENDOR=""
+ARG SIGN_VENDOR_ID=""
+RUN if [ -n "$SIGN_VENDOR_ID" ]; then \
+        sed -i -E \
+            -e "s/(\"vendor\": *\")[^\"]*/\1$SIGN_VENDOR/" \
+            -e "s/(\"vendorId\": *\")[^\"]*/\1$SIGN_VENDOR_ID/" manifest.json && \
+        grep -q "\"vendorId\": \"$SIGN_VENDOR_ID\"" manifest.json; \
+    fi
+
 RUN . /opt/axis/acapsdk/environment-setup* && acap-build ./

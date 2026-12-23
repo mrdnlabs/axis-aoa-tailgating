@@ -1,6 +1,9 @@
 # Device credentials
 .env.devices
 
+# Signing identity (vendor e-mail and ID); see README "Sign"
+.env.signing
+
 # Build artifacts
 *.eap
 *.o

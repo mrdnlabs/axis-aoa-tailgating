@@ -36,10 +36,20 @@ CivetWeb sources by sha256.
 ### 2. Sign
 
 Release builds are signed with the Axis **ACAP Signing Service**
-(<https://www.axis.com/support/acap-signing>, any axis.com account): set your
-assigned `vendorId` in `app/manifest.json` (it must match `vendor`), rebuild,
-then upload each `.eap` to the service, which returns the signed package.
-`build.sh` warns while `vendorId` is still the `0000000000` placeholder.
+(<https://www.axis.com/support/acap-signing>, any axis.com account). The
+manifest's `vendor` must be that account's e-mail address and `vendorId` the ID
+the page shows; both are visible to anyone who gets the package. Keep them out
+of git by putting them in `.env.signing` (git-ignored), which `build.sh` writes
+into the package:
+
+```bash
+SIGN_VENDOR="you@example.com"
+SIGN_VENDOR_ID="0123456789"
+```
+
+Rebuild, then upload each `.eap` to the service, which returns the signed
+package. Without `.env.signing` the build keeps placeholders and cannot be
+signed.
 
 A signed package installs with **Allow unsigned applications** left off,
 which is the AXIS OS 12 default. Only for lab testing an unsigned build should

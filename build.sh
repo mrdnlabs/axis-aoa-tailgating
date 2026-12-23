@@ -21,9 +21,18 @@ grep -q "APP_VERSION \"${APP_VER}\"" "${SCRIPT_DIR}/app/version.h" || {
   echo "ERROR: app/version.h APP_VERSION does not match manifest version ${APP_VER}" >&2; exit 1; }
 grep -q "v${APP_VER}<" "${SCRIPT_DIR}/app/html/index.html" || {
   echo "ERROR: app/html/index.html version badge does not match ${APP_VER}" >&2; exit 1; }
-if grep -q '"vendorId": *"0000000000"' "${SCRIPT_DIR}/app/manifest.json"; then
-  echo "WARNING: manifest vendorId is the placeholder 0000000000; the ACAP Signing" >&2
-  echo "         Service will reject this package. Set your real vendorId first." >&2
+
+# Signing identity.  The signing service requires the manifest's vendor and
+# vendorId to match the signing account (vendor = its e-mail address), so they
+# come from the git-ignored .env.signing instead of the committed manifest.
+SIGN_VENDOR=""; SIGN_VENDOR_ID=""
+if [[ -f "${SCRIPT_DIR}/.env.signing" ]]; then
+  . "${SCRIPT_DIR}/.env.signing"
+  [[ "$SIGN_VENDOR" =~ ^[A-Za-z0-9.@_+\ -]+$ && "$SIGN_VENDOR_ID" =~ ^[A-Fa-f0-9]{10}$ ]] || {
+    echo "ERROR: .env.signing needs SIGN_VENDOR and a 10-hex-digit SIGN_VENDOR_ID" >&2; exit 1; }
+else
+  echo "NOTE: no .env.signing, so vendorId stays a placeholder and the signing" >&2
+  echo "      service will reject this package.  Fine for lab builds." >&2
 fi
 
 # Download + integrity-check CivetWeb.  A git tag is mutable, so pin the
@@ -75,6 +84,8 @@ docker build \
   --build-arg ARCH="${ARCH}" \
   --build-arg VERSION="${VERSION}" \
   --build-arg SDK_DIGEST="${SDK_DIGEST}" \
+  --build-arg SIGN_VENDOR="${SIGN_VENDOR}" \
+  --build-arg SIGN_VENDOR_ID="${SIGN_VENDOR_ID}" \
   --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
   -t "${IMAGE_TAG}" \
   "${SCRIPT_DIR}"
