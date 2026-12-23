@@ -51,6 +51,10 @@ Rebuild, then upload each `.eap` to the service, which returns the signed
 package. Without `.env.signing` the build keeps placeholders and cannot be
 signed.
 
+AXIS OS refuses to upgrade an app to a package with a different `vendorId`
+(upload error 27). Remove a placeholder lab build before installing the signed
+one, and keep signing with the same account so later versions can upgrade.
+
 A signed package installs with **Allow unsigned applications** left off,
 which is the AXIS OS 12 default. Only for lab testing an unsigned build should
 you turn it on temporarily, and back off afterwards. A factory reset turns it
@@ -63,7 +67,7 @@ signed package via VAPIX:
 
 ```bash
 curl -k --anyauth -u "$CAMERA_USER:$CAMERA_PASS" \
-  -F "packfil=@AOA_Entry_Verify_1_2_0_aarch64_signed.eap" \
+  -F "packfil=@signed_AOA_Entry_Verify_1_2_0_aarch64.eap" \
   "https://$CAMERA_IP/axis-cgi/applications/upload.cgi"
 ```
 
